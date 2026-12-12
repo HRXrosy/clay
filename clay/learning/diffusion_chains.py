@@ -52,6 +52,17 @@ class Finger:
         return (self.cls, self.kind, self.model, self.l_nm, self.w_nm, self.well)
 
 
+def is_dummy_finger(f: Finger) -> bool:
+    """True for an electrically tied-off MOS finger (``source == drain``).
+
+    A conducting MOS switch or amplifier always bridges two distinct nets; a
+    MOS finger with shorted source and drain carries zero DC channel current
+    and acts as a dummy/edge-shield device. Varactors (``cls == 'cap_var'``)
+    are excluded because both diffusion sides tie to the body net by definition.
+    """
+    return f.cls == "mos" and f.source == f.drain
+
+
 @dataclass(frozen=True)
 class Chain:
     name: str
@@ -247,13 +258,74 @@ def _mirror_trail(trail, sym, by_key):
     return out
 
 
-def _symmetric_trail(comp, sym, by_key):
-    """One sigma-palindromic trail through a sigma-invariant component, or None.
+def _rotate_circuit_to(trail: List[Tuple[Finger, str, str]], preferred_nets: Sequence[str]) -> List[Tuple[Finger, str, str]]:
+    """If ``trail`` is a closed Euler walk, cyclically rotate it to start/end at a preferred net."""
+    if not trail or trail[0][1] != trail[-1][2] or not preferred_nets:
+        return trail
+    pref_set = set(preferred_nets)
+    if trail[0][1] in pref_set:
+        return trail
+    for net in preferred_nets:
+        for i, (_, a, _) in enumerate(trail):
+            if a == net:
+                return trail[i:] + trail[:i]
+    return trail
 
-    Pick one finger of every mirror pair (the half ``H``), walk an Euler trail
-    of ``H`` that ends on a sigma-fixed net, then append its mirror image.
-    sigma-fixed fingers are only admitted as a closed walk at that centre net.
+
+def _attach_dummies_to_trails(
+    trails: List[List[Tuple[Finger, str, str]]],
+    dummies: Sequence[Finger],
+) -> Tuple[List[List[Tuple[Finger, str, str]]], List[Finger]]:
+    """Place ``S == D`` dummy fingers on the outer endpoints of active trails.
+
+    Closed active trails are rotated so their outer endpoints land on nets with
+    available dummies (preferring nets with >=2 dummies so both outer edges are
+    shielded). Dummies are appended/prepended in balanced rounds across the two
+    outer edges and are never inserted into a trail's interior.
     """
+    if not dummies or not trails:
+        return trails, list(dummies)
+    pool: Dict[str, List[Finger]] = {}
+    for d in dummies:
+        pool.setdefault(d.source, []).append(d)
+
+    out_trails: List[List[Tuple[Finger, str, str]]] = []
+    for raw in trails:
+        # Prefer nets with >=2 remaining dummies, then any net with >=1 dummy.
+        pref = sorted(
+            [n for n, ds in pool.items() if ds],
+            key=lambda n: (-len(pool[n]), n),
+        )
+        t = list(_rotate_circuit_to(raw, pref))
+        # Balanced outer-edge attachment rounds: left outer edge, then right outer edge.
+        # Prefer a dummy whose gate net matches the adjacent finger's gate net to avoid
+        # unnecessary gate-wire crossovers.
+        while True:
+            placed_any = False
+            left_net = t[0][1]
+            if pool.get(left_net):
+                adj_gate = t[0][0].gate
+                pick_i = next((i for i, d in enumerate(pool[left_net]) if d.gate == adj_gate), 0)
+                d = pool[left_net].pop(pick_i)
+                t.insert(0, (d, left_net, left_net))
+                placed_any = True
+            right_net = t[-1][2]
+            if pool.get(right_net):
+                adj_gate = t[-1][0].gate
+                pick_i = next((i for i, d in enumerate(pool[right_net]) if d.gate == adj_gate), 0)
+                d = pool[right_net].pop(pick_i)
+                t.append((d, right_net, right_net))
+                placed_any = True
+            if not placed_any:
+                break
+        out_trails.append(t)
+
+    leftover = [d for ds in pool.values() for d in ds]
+    return out_trails, leftover
+
+
+def _partition_symmetric(comp: Sequence[Finger], sym, by_key):
+    """Split a sigma-invariant finger list into mirror-pair half + sigma-fixed fingers."""
     fixed_net = lambda n: sym.net_map.get(n, n) == n
     pairs, fixed = [], []
     seen = set()
@@ -275,6 +347,126 @@ def _symmetric_trail(comp, sym, by_key):
             if not fixed_net(n):
                 side_a.add(n)
                 side_b.add(sym.net_map.get(n, n))
+    return half, fixed
+
+
+def _symmetric_edge_dummy_chains(comp, sym, by_key):
+    """Build edge-dummy-shielded symmetric trail(s) for a sigma-invariant component.
+
+    Returns either ``("self_symmetric", trail)``, ``("mirror_pair", half_trail)``,
+    or ``None`` if the component cannot be formed as a single symmetric or
+    mirrored edge-shielded construction.
+    """
+    fixed_net = lambda n: sym.net_map.get(n, n) == n
+    actives = [f for f in comp if not is_dummy_finger(f)]
+    dummies = [f for f in comp if is_dummy_finger(f)]
+    if not actives or not dummies:
+        return None
+
+    half_act, fixed_act = _partition_symmetric(actives, sym, by_key)
+    half_dum, fixed_dum = _partition_symmetric(dummies, sym, by_key)
+    if fixed_dum:
+        return None  # sigma-fixed dummy cannot sit on one outer edge without breaking symmetry
+
+    # Align each dummy pair with half_act's non-fixed nets when possible.
+    act_nonfixed = {n for f in half_act for n in (f.source, f.drain) if not fixed_net(n)}
+    aligned_dum: List[Finger] = []
+    for d in half_dum:
+        m = _map_finger(d, sym, by_key)
+        if d.source in act_nonfixed or fixed_net(d.source):
+            aligned_dum.append(d)
+        elif m.source in act_nonfixed:
+            aligned_dum.append(m)
+        else:
+            aligned_dum.append(d)
+
+    if not half_act or len(_components(half_act)) != 1:
+        return None
+
+    # Count dummies per net on half_act's side.
+    dum_counts: Dict[str, int] = {}
+    for d in aligned_dum:
+        dum_counts[d.source] = dum_counts.get(d.source, 0) + 1
+
+    # Case 1: If no fixed actives and half_act carries >=2 dummies on a non-fixed net,
+    # merging into one palindromic chain would trap at least one dummy inside; keeping
+    # a mirror pair of edge-shielded chains places every dummy on an outer edge.
+    nonfixed_multi = [n for n, cnt in dum_counts.items() if cnt >= 2 and not fixed_net(n)]
+    if not fixed_act and nonfixed_multi:
+        half_trails = _trails(half_act, start_pref=nonfixed_multi)
+        if len(half_trails) == 1:
+            wrapped, leftover = _attach_dummies_to_trails(half_trails, aligned_dum)
+            if not leftover:
+                return ("mirror_pair", wrapped[0])
+
+    # Case 2: Single self-symmetric palindromic active chain with mirror-paired dummies
+    # placed on BOTH outer edges.
+    pref_outer = sorted(dum_counts, key=lambda n: (-dum_counts[n], n))
+    half_trails = _trails(half_act, start_pref=pref_outer)
+    if len(half_trails) != 1:
+        return None
+    t = _rotate_circuit_to(half_trails[0], pref_outer)
+    # The trail must end on a sigma-fixed net to meet its mirror image cleanly.
+    if not fixed_net(t[-1][2]):
+        if fixed_net(t[0][1]):
+            t = [(f, b, a) for f, a, b in reversed(t)]
+        else:
+            return None
+    elif t[0][1] not in dum_counts and t[-1][2] in dum_counts and fixed_net(t[0][1]):
+        t = [(f, b, a) for f, a, b in reversed(t)]
+
+    centre = t[-1][2]
+    middle: List[Tuple[Finger, str, str]] = []
+    if fixed_act:
+        if any(not (fixed_net(f.source) and fixed_net(f.drain)) for f in fixed_act):
+            return None
+        ct = _trails(fixed_act, start_pref=[centre])
+        if len(ct) != 1 or ct[0][0][1] != centre or ct[0][-1][2] != centre:
+            return None
+        middle = ct[0]
+
+    sym_trail = t + middle + _mirror_trail(t, sym, by_key)
+    left_net = sym_trail[0][1]
+    right_net = sym_trail[-1][2]
+    left_gate = sym_trail[0][0].gate
+    right_gate = sym_trail[-1][0].gate
+    left_dums: List[Tuple[Finger, str, str]] = []
+    right_dums: List[Tuple[Finger, str, str]] = []
+    leftover_dums: List[Finger] = []
+    for d in aligned_dum:
+        m = _map_finger(d, sym, by_key)
+        can_dm = d.source == left_net and m.source == right_net
+        can_md = m.source == left_net and d.source == right_net
+        if can_dm and can_md:
+            # Both orientations legal on the endpoint nets: prefer matching adjacent gate net.
+            score_dm = (d.gate == left_gate) + (m.gate == right_gate)
+            score_md = (m.gate == left_gate) + (d.gate == right_gate)
+            if score_md > score_dm:
+                d, m = m, d
+            left_dums.append((d, left_net, left_net))
+            right_dums.insert(0, (m, right_net, right_net))
+        elif can_dm:
+            left_dums.append((d, left_net, left_net))
+            right_dums.insert(0, (m, right_net, right_net))
+        elif can_md:
+            left_dums.append((m, left_net, left_net))
+            right_dums.insert(0, (d, right_net, right_net))
+        else:
+            leftover_dums.append(d)
+    if leftover_dums:
+        return None
+    return ("self_symmetric", left_dums + sym_trail + right_dums)
+
+
+def _symmetric_trail(comp, sym, by_key):
+    """One sigma-palindromic trail through a sigma-invariant component, or None.
+
+    Pick one finger of every mirror pair (the half ``H``), walk an Euler trail
+    of ``H`` that ends on a sigma-fixed net, then append its mirror image.
+    sigma-fixed fingers are only admitted as a closed walk at that centre net.
+    """
+    fixed_net = lambda n: sym.net_map.get(n, n) == n
+    half, fixed = _partition_symmetric(comp, sym, by_key)
     if not half:
         return None
     if len(_components(half)) != 1:
@@ -302,12 +494,18 @@ def _symmetric_trail(comp, sym, by_key):
 
 
 def diffusion_chains(fingers: Sequence[Finger], symmetry=None, *,
-                     max_fingers: Optional[int] = None, share: bool = True) -> Tuple[Chain, ...]:
+                     max_fingers: Optional[int] = None, share: bool = True,
+                     edge_dummies: bool = True) -> Tuple[Chain, ...]:
     """Chains covering every finger exactly once (see module docstring).
 
     ``share=False`` gives every device its own chain (fingers of one device
     still share their own S/D), which is the training layouts' style and the
     baseline the decision step compares against.
+
+    ``edge_dummies=True`` (default): electrically tied-off MOS fingers
+    (``source == drain``) are placed on the outer endpoints of compatible
+    active diffusion chains rather than buried in the chain interior or split
+    away as orphan single-finger islands.
     """
     by_key = {f.key: f for f in fingers}
     groups: Dict[Tuple, List[Finger]] = {}
@@ -319,6 +517,19 @@ def diffusion_chains(fingers: Sequence[Finger], symmetry=None, *,
 
     def new_name():
         return f"c{next(names)}"
+
+    def _emit_non_sym_trails(sub_fingers: Sequence[Finger]) -> List[List[Tuple[Finger, str, str]]]:
+        if not edge_dummies:
+            return _trails(sub_fingers)
+        act = [f for f in sub_fingers if not is_dummy_finger(f)]
+        dum = [f for f in sub_fingers if is_dummy_finger(f)]
+        if not act or not dum:
+            return _trails(sub_fingers)
+        act_trails = [t for sc in _components(act) for t in _trails(sc)]
+        wrapped, leftover = _attach_dummies_to_trails(act_trails, dum)
+        if leftover:
+            wrapped.extend(_trails(leftover))
+        return wrapped
 
     for group in sorted(groups, key=str):
         members = groups[group]
@@ -335,7 +546,7 @@ def diffusion_chains(fingers: Sequence[Finger], symmetry=None, *,
             if keys & done:
                 continue
             if symmetry is None:
-                for trail in _trails(comp):
+                for trail in _emit_non_sym_trails(comp):
                     for piece in _split(trail, max_fingers):
                         chains.append(_as_chain(new_name(), piece))
                 done |= keys
@@ -344,7 +555,7 @@ def diffusion_chains(fingers: Sequence[Finger], symmetry=None, *,
             if mate_keys != keys:
                 if not mate_keys <= set(by_key):
                     raise ValueError("symmetry maps a finger outside the netlist")
-                for trail in _trails(comp):
+                for trail in _emit_non_sym_trails(comp):
                     for piece in _split(trail, max_fingers):
                         a = _as_chain(new_name(), piece)
                         b = _as_chain(new_name(), _mirror_trail(piece, symmetry, by_key),
@@ -352,12 +563,30 @@ def diffusion_chains(fingers: Sequence[Finger], symmetry=None, *,
                         chains.extend([a, b])
                 done |= keys | mate_keys
                 continue
+            if edge_dummies:
+                ed = _symmetric_edge_dummy_chains(comp, symmetry, by_key)
+                if ed is not None:
+                    kind, trail = ed
+                    if kind == "self_symmetric" and (not max_fingers or len(trail) <= max_fingers):
+                        chains.append(_as_chain(new_name(), trail, self_symmetric=True))
+                        done |= keys
+                        continue
+                    if kind == "mirror_pair" and (not max_fingers or len(trail) <= max_fingers):
+                        a = _as_chain(new_name(), trail)
+                        b = _as_chain(new_name(), _mirror_trail(trail, symmetry, by_key),
+                                      mirror_of=a.name)
+                        chains.extend([a, b])
+                        done |= keys
+                        continue
             sym_trail = _symmetric_trail(comp, symmetry, by_key)
             if sym_trail is not None and (not max_fingers or len(sym_trail) <= max_fingers):
                 chains.append(_as_chain(new_name(), sym_trail, self_symmetric=True))
                 done |= keys
                 continue
             # Fallback: mirror pairs as separate mirrored chains, fixed fingers alone.
+            # When edge_dummies is enabled, allow mirror-paired dummies on a sigma-fixed
+            # net to wrap compatible sigma-fixed active chains (e.g. a tail transistor
+            # flanked by its left/right mirror dummies).
             pair_half, fixed = [], []
             seen = set()
             for f in comp:
@@ -367,6 +596,70 @@ def diffusion_chains(fingers: Sequence[Finger], symmetry=None, *,
                 elif f.key not in seen:
                     seen.update({f.key, g.key})
                     pair_half.append(f)
+            if edge_dummies and any(is_dummy_finger(f) for f in comp):
+                pair_act = [f for f in pair_half if not is_dummy_finger(f)]
+                pair_dum = [f for f in pair_half if is_dummy_finger(f)]
+                fixed_act = [f for f in fixed if not is_dummy_finger(f)]
+                fixed_dum = [f for f in fixed if is_dummy_finger(f)]
+
+                # 1. Pair-half actives absorb matching pair-half dummies on their outer edges.
+                rem_pair_dum = list(pair_dum)
+                for sub in _components(pair_act) if pair_act else []:
+                    sub_trails = _trails(sub)
+                    wrapped, rem_pair_dum = _attach_dummies_to_trails(sub_trails, rem_pair_dum)
+                    for trail in wrapped:
+                        for piece in _split(trail, max_fingers):
+                            a = _as_chain(new_name(), piece)
+                            b = _as_chain(new_name(), _mirror_trail(piece, symmetry, by_key),
+                                          mirror_of=a.name)
+                            chains.extend([a, b])
+
+                # 2. Fixed actives absorb remaining mirror-paired dummies on sigma-fixed nets
+                #    symmetrically at BOTH outer edges, plus any fixed dummies.
+                fixed_dum_nets = [
+                    d.source for d in rem_pair_dum
+                    if symmetry.net_map.get(d.source, d.source) == d.source
+                ]
+                rem_fixed_dum = list(fixed_dum)
+                for sub in _components(fixed_act) if fixed_act else []:
+                    sub_trails = _trails(sub, start_pref=fixed_dum_nets)
+                    for raw_trail in sub_trails:
+                        trail = list(_rotate_circuit_to(raw_trail, fixed_dum_nets))
+                        # Wrap symmetrically with any mirror-paired dummy whose net matches both ends.
+                        while True:
+                            left_net, right_net = trail[0][1], trail[-1][2]
+                            match_idx = next(
+                                (
+                                    idx for idx, d in enumerate(rem_pair_dum)
+                                    if d.source == left_net
+                                    and _map_finger(d, symmetry, by_key).source == right_net
+                                ),
+                                None,
+                            )
+                            if match_idx is None:
+                                break
+                            d = rem_pair_dum.pop(match_idx)
+                            m = _map_finger(d, symmetry, by_key)
+                            trail = [(d, left_net, left_net)] + trail + [(m, right_net, right_net)]
+                        wrapped_f, rem_fixed_dum = _attach_dummies_to_trails([trail], rem_fixed_dum)
+                        for piece in _split(wrapped_f[0], max_fingers):
+                            chains.append(_as_chain(new_name(), piece, self_symmetric=_palindrome(piece, symmetry)))
+
+                # 3. Any unmatched dummies remain standalone chains (full finger coverage).
+                for sub in _components(rem_pair_dum) if rem_pair_dum else []:
+                    for trail in _trails(sub):
+                        for piece in _split(trail, max_fingers):
+                            a = _as_chain(new_name(), piece)
+                            b = _as_chain(new_name(), _mirror_trail(piece, symmetry, by_key),
+                                          mirror_of=a.name)
+                            chains.extend([a, b])
+                for sub in _components(rem_fixed_dum) if rem_fixed_dum else []:
+                    for trail in _trails(sub):
+                        for piece in _split(trail, max_fingers):
+                            chains.append(_as_chain(new_name(), piece, self_symmetric=_palindrome(piece, symmetry)))
+                done |= keys
+                continue
+
             for sub in _components(pair_half) if pair_half else []:
                 for trail in _trails(sub):
                     for piece in _split(trail, max_fingers):
@@ -396,10 +689,41 @@ def _palindrome(trail, sym) -> bool:
     return [m(n) for n in reversed(nets)] == nets and [m(g) for g in reversed(gates)] == gates
 
 
+def dummy_edge_metrics(chains: Sequence[Chain]) -> Dict[str, int]:
+    """Audit where electrical dummy MOS fingers (``S == D``) sit across ``chains``.
+
+    Returns counts of total dummy fingers, dummies placed in contiguous outer
+    edge positions of chains containing active fingers, dummies buried in the
+    interior between active fingers, and orphan dummy-only chains.
+    """
+    total = outer = interior = orphan_chains = 0
+    for c in chains:
+        flags = [is_dummy_finger(f) for f in c.fingers]
+        n_dum = sum(flags)
+        if not n_dum:
+            continue
+        total += n_dum
+        if n_dum == len(flags):
+            orphan_chains += 1
+            continue
+        first_act = flags.index(False)
+        last_act = len(flags) - 1 - flags[::-1].index(False)
+        n_outer = first_act + (len(flags) - 1 - last_act)
+        outer += n_outer
+        interior += n_dum - n_outer
+    return {
+        "dummy_fingers": total,
+        "outer_edge_dummies": outer,
+        "interior_dummies": interior,
+        "orphan_dummy_chains": orphan_chains,
+    }
+
+
 def chains_report(chains: Sequence[Chain]) -> Dict[str, object]:
     shared = sum(c.size - 1 for c in chains)
     return {"schema": SCHEMA, "chains": len(chains), "fingers": sum(c.size for c in chains),
             "shared_segments": shared,
             "mirror_pairs": sum(1 for c in chains if c.mirror_of),
             "self_symmetric": sum(1 for c in chains if c.self_symmetric),
-            "max_fingers": max((c.size for c in chains), default=0)}
+            "max_fingers": max((c.size for c in chains), default=0),
+            **dummy_edge_metrics(chains)}

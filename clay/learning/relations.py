@@ -33,12 +33,27 @@ class RelationEffects:
     axis_rule: str
     #: Blocks without a mirror mate are softly centred on the axis.
     soft_centre_unpaired: bool
+    #: Electrically tied-off MOS fingers (S == D) are placed on outer chain edges.
+    enforce_edge_dummies: bool = True
+    #: Contact policy source: 'learned' (from library) or 'full_capacity' (fill
+    #: every diffusion segment to its PDK-legal contact capacity).
+    contact_density: str = "learned"
 
     def axes(self) -> Tuple[str, ...]:
         """Axis candidates (absolute directions) implied by ``axis_rule``."""
         if self.axis_rule == "free":
             return ("vertical", "horizontal")
         return ("vertical",) if self.axis_rule == "parallel" else ("horizontal",)
+
+    def effective_contact_policy(self, learned_policy):
+        """Return the contact policy actually applied to diffusion segments."""
+        if self.contact_density == "full_capacity":
+            return {
+                "rows": {"kind": "fraction", "f": 1.0},
+                "first_contact_free_margin_fraction": 0.5,
+                "source": "intent:contact_density=full_capacity",
+            }
+        return learned_policy
 
 
 @dataclass(frozen=True)
@@ -73,10 +88,21 @@ RELATIONS: Dict[str, Relation] = {
         effect=lambda d: ("keep_gates", d == "enforce"),
         default=False,
         summary="gate-bearing blocks keep their gate direction"),
+    "edge_dummies": Relation(
+        decisions=("enforce", "off"),
+        effect=lambda d: ("enforce_edge_dummies", d == "enforce"),
+        default=True,
+        summary="electrically tied-off MOS dummies (S == D) sit on outer chain edges"),
+    "contact_density": Relation(
+        decisions=("learned", "full_capacity"),
+        effect=lambda d: ("contact_density", d),
+        default="learned",
+        summary="diffusion contact rows: learned policy or full width capacity"),
 }
 
 _FIELDS = {"enforce_mirror_pairs": "mirror_pairs", "axis_rule": "mirror_axis",
-           "soft_centre_unpaired": "centre_fixed_devices", "keep_gates": "uniform_gate_orientation"}
+           "soft_centre_unpaired": "centre_fixed_devices", "keep_gates": "uniform_gate_orientation",
+           "enforce_edge_dummies": "edge_dummies", "contact_density": "contact_density"}
 
 
 def relation_effects(library: Mapping[str, object]) -> RelationEffects:

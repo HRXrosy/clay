@@ -102,12 +102,13 @@ def assemble(circuit, library, pack, *, fold_target=None, axis=None, symmetry=No
     # A missing contact policy is refused by the constructor that needs it
     # (call() names the missing ContactPolicy), not up front: an alternative
     # constructor with its own library may not need it at all (S5).
-    policy = library["contact_policies"].get(pack.pdk_id)
     effects = relation_effects(library)
+    policy = effects.effective_contact_policy(library["contact_policies"].get(pack.pdk_id))
     keep_gates = orient and effects.keep_gates
     sym = symmetry if effects.enforce_mirror_pairs else None
     fingers = fold_devices(circuit, fold_target, pack=pack)
-    chains = diffusion_chains(fingers, sym, share=share)
+    chains = diffusion_chains(fingers, sym, share=share,
+                              edge_dummies=effects.enforce_edge_dummies)
     index = _index()
     units = placement_units(chains, circuit, sym, chain_classes=_chain_classes(index))
     held = {**(held or {}), "Pack": pack}
@@ -513,7 +514,8 @@ def finalize(circuit, library, pack, output, search, chosen, *, quick_seconds=15
             "decider": certificate,
             "chains": [c.as_dict() for c in a["chains"]],
             "blocks": {n: b.as_dict() for n, b in a["blocks"].items()},
-            "learned_used": {"contact_policy": library["contact_policies"].get(pack.pdk_id),
+            "learned_used": {"contact_policy": relation_effects(library).effective_contact_policy(
+                                 library["contact_policies"].get(pack.pdk_id)),
                              "relations": {k: v["decision"]
                                            for k, v in library["relations"].items()},
                              "resistor_style": library["resistor_style"].get(pack.pdk_id)},
