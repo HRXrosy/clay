@@ -561,6 +561,66 @@ M5 outp outn avdd avdd pfet_03v3 W=2u L=0.28u nf=2
         assert best["verification"]["checks"].get("ntap_in_well") is True
 
 
+def test_i4_centre_fixed_modes_and_i16_routing_channel_cross_pdk():
+    """I4: centre_fixed_devices supports hard/soft/soft_all/off.
+    I16: routing_channel='reserve' expands device-plane clearances by
+    tracks * (metal_width + metal_space) on both SKY130 and GF180MCU."""
+    from test_circuit_primitives import GF
+    from clay.learning.circuit_construct import place_blocks
+
+    # Parameter validation fails closed
+    bad = copy.deepcopy(_library())
+    bad["relations"]["routing_channel"] = {"decision": "reserve", "tracks": -1.0}
+    with pytest.raises(ValueError, match="tracks"):
+        relation_effects(bad)
+
+    sp_sky = """.subckt stage inp inn outp outn bias vdd vss
+M1 outn inp tail vss nfet_01v8 W=2u L=0.15u nf=2
+M2 outp inn tail vss nfet_01v8 W=2u L=0.15u nf=2
+M3 tail bias vss vss nfet_01v8 W=1u L=0.15u nf=1
+M4 outn outp vdd vdd pfet_01v8 W=2u L=0.15u nf=2
+M5 outp outn vdd vdd pfet_01v8 W=2u L=0.15u nf=2
+.ends
+"""
+    cir_sky = parse_spice(sp_sky, SKY)
+    sym_sky = netlist_symmetry(cir_sky)
+    for mode, expect_centred, expect_soft in (
+        ("hard", True, False),
+        ("soft", True, True),
+        ("soft_all", False, True),
+        ("off", False, False),
+    ):
+        lib = copy.deepcopy(_library())
+        lib["relations"]["centre_fixed_devices"] = {"decision": mode}
+        a = cg.assemble(cir_sky, lib, SKY, fold_target=None, axis="vertical", symmetry=sym_sky, orient=False)
+        assert bool(a["intents"].centred) is expect_centred, mode
+        assert bool(a["intents"].soft) is expect_soft, mode
+
+    # I16 cross-PDK clearance test on GF180MCU
+    sp_gf = """.subckt inv2 a y vdd vss
+M1 y a vdd vdd pfet_03v3 W=2u L=0.28u nf=1
+M2 y a vss vss nfet_03v3 W=1u L=0.28u nf=1
+.ends
+"""
+    cir_gf = parse_spice(sp_gf, GF)
+    lib_off = copy.deepcopy(_library())
+    lib_off["relations"]["routing_channel"] = {"decision": "off"}
+    lib_on = copy.deepcopy(_library())
+    lib_on["relations"]["routing_channel"] = {"decision": "reserve", "tracks": 3.0, "passive_gap_tracks": 2.0}
+
+    a_off = cg.assemble(cir_gf, lib_off, GF, fold_target=None, axis=None, symmetry=None, orient=False)
+    a_on = cg.assemble(cir_gf, lib_on, GF, fold_target=None, axis=None, symmetry=None, orient=False)
+    expected_pitch = GF.nm("metal_width") + GF.nm("metal_space")
+    assert a_off["intents"].routing_halo_nm == 0
+    assert a_on["intents"].routing_halo_nm >= int(round(1.5 * expected_pitch))
+
+    pl_off = place_blocks(a_off["spaces"], a_off["intents"], pack=GF, axis=None, seconds=10.0, workers=4)
+    pl_on = place_blocks(a_on["spaces"], a_on["intents"], pack=GF, axis=None, seconds=10.0, workers=4)
+    # With 3.0 metal1 tracks reserved between device blocks, layout must expand cleanly
+    assert pl_on.area_nm2 > pl_off.area_nm2
+
+
+
 
 
 

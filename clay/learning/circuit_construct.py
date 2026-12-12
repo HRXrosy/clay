@@ -179,6 +179,7 @@ class PlacementIntents:
     centred: List[str]
     soft: List[str]
     extra: Mapping[str, Any] = field(default_factory=dict)
+    routing_halo_nm: int = 0
 
 
 def _unit_nets(unit: Unit, circuit) -> frozenset:
@@ -209,6 +210,9 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
                       aspect_ratio: str = "off",
                       aspect_min_ratio: float = 0.5,
                       aspect_max_ratio: float = 2.0,
+                      routing_channel: str = "off",
+                      routing_channel_tracks: float = 1.0,
+                      routing_passive_gap_tracks: float = 2.0,
                       circuit=None, spaces=None, pack=None) -> PlacementIntents:
     """Mirror pairs, hard-centred and soft-centred units about ``axis``, plus
     optional co-cell multi-plane stacking (I13), mirror-pair proximity (I7),
@@ -310,6 +314,18 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
         if hpwl_groups:
             extra["net_hpwl"] = hpwl_groups
 
+    routing_halo_nm = 0
+    passive_corridor_nm = 0
+    if routing_channel == "reserve" and pack is not None:
+        g = pack.nm("grid")
+        track_pitch = pack.nm("metal_width") + pack.nm("metal_space")
+        if routing_channel_tracks > 0.0:
+            raw_halo = int(round(0.5 * float(routing_channel_tracks) * track_pitch))
+            routing_halo_nm = ((raw_halo + g - 1) // g) * g
+        if routing_passive_gap_tracks > 0.0:
+            raw_corr = int(round(float(routing_passive_gap_tracks) * track_pitch))
+            passive_corridor_nm = ((raw_corr + g - 1) // g) * g
+
     if passive_envelope == "sandwich" and axis is not None and pairs and spaces is not None:
         mos_names = tuple(u.name for u in ordered if u.cls == "mos")
         if mos_names:
@@ -322,7 +338,7 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
             centred_mos = [m for m in centred if m in by_name and by_name[m].cls == "mos"]
             hard_line_span = sum(
                 min(v.block.outer[trans + 2] - v.block.outer[trans] for v in spaces[m].variants)
-                + 2 * spaces[m].variants[0].block.halo
+                + 2 * (spaces[m].variants[0].block.halo + routing_halo_nm)
                 for m in centred_mos
             )
             if pack is not None and len({by_name[m].well is not None for m in centred_mos}) > 1:
@@ -349,14 +365,14 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
                     ov_nm = int(round(float(passive_overhang_ratio) * p_span))
                     if p_span + 2 * ov_nm < req_span:
                         ov_nm = (req_span - p_span + 1) // 2
-                    sandwich_specs.append((a, b, mos_names, ov_nm))
+                    sandwich_specs.append((a, b, mos_names, ov_nm, passive_corridor_nm))
             if sandwich_specs:
                 extra["passive_sandwich"] = sandwich_specs
 
     if aspect_ratio == "bounded":
         extra["aspect_ratio"] = (float(aspect_min_ratio), float(aspect_max_ratio))
 
-    return PlacementIntents(pairs, centred, soft, extra=extra)
+    return PlacementIntents(pairs, centred, soft, extra=extra, routing_halo_nm=routing_halo_nm)
 
 
 def place_blocks(spaces, intents, *, pack, axis=None, seconds, workers=8, hint=None,
@@ -367,7 +383,13 @@ def place_blocks(spaces, intents, *, pack, axis=None, seconds, workers=8, hint=N
     ``defer_canonical`` / ``pinned_area_nm2``: two-stage placement for the
     construction search (design doc §6, plan A) - see ``solve_blocks``.
     """
-    return solve_blocks(solver_blocks(spaces), grid=pack.nm("grid"),
+    s_blocks = solver_blocks(spaces)
+    if getattr(intents, "routing_halo_nm", 0) > 0:
+        extra_h = int(intents.routing_halo_nm)
+        for blk in s_blocks.values():
+            if blk["plane"] == "device":
+                blk["halo"] = int(blk["halo"]) + extra_h
+    return solve_blocks(s_blocks, grid=pack.nm("grid"),
                         well_to_opposite=pack.nm("well_to_opposite_active"),
                         well_space=pack.nm("well_space"), axis=axis,
                         pairs=intents.pairs, centred=intents.centred,

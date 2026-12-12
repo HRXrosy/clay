@@ -247,9 +247,10 @@ def _net_hpwl(ctx, net_groups):
 
 
 def _passive_sandwich(ctx, specs):
-    """``(p1, p2, core_blocks, overhang_nm)``: active MOS core blocks sit
-    between the mirrored framing passive pair ``(p1, p2)`` along the symmetry
-    direction and within ``p1``'s transverse span plus ``overhang_nm``.
+    """``(p1, p2, core_blocks, overhang_nm[, corridor_nm])``: active MOS core
+    blocks sit between the mirrored framing passive pair ``(p1, p2)`` along
+    the symmetry direction (with optional ``corridor_nm`` routing channel on
+    each side) and within ``p1``'s transverse span plus ``overhang_nm``.
 
     Because ``(p1, p2)`` is a mirror pair about the symmetry axis, placing
     ``p1`` on the lower side and ``p2`` on the upper side breaks flip symmetry
@@ -261,19 +262,22 @@ def _passive_sandwich(ctx, specs):
     m, coord = ctx.m, ctx.coord
     along = ctx.along
     trans = 1 - along
-    for p1, p2, core_blocks, overhang_nm in specs:
+    for spec in specs:
+        p1, p2, core_blocks, overhang_nm = spec[:4]
+        corridor_nm = spec[4] if len(spec) > 4 else 0
         if not core_blocks:
             continue
         ov_u = int(overhang_nm) // ctx.grid
+        corr_u = -(-int(corridor_nm) // ctx.grid) if corridor_nm > 0 else 0
         p1_hi = coord(p1, "outer", along + 2)
         p2_lo = coord(p2, "outer", along)
         p1_tlo, p1_thi = coord(p1, "outer", trans), coord(p1, "outer", trans + 2)
-        m.Add(p1_hi <= p2_lo)
+        m.Add(p1_hi + 2 * corr_u <= p2_lo)
         for n in core_blocks:
             n_lo, n_hi = coord(n, "outer", along), coord(n, "outer", along + 2)
             n_tlo, n_thi = coord(n, "outer", trans), coord(n, "outer", trans + 2)
-            m.Add(p1_hi <= n_lo)
-            m.Add(n_hi <= p2_lo)
+            m.Add(p1_hi + corr_u <= n_lo)
+            m.Add(n_hi + corr_u <= p2_lo)
             m.Add(n_tlo >= p1_tlo - ov_u)
             m.Add(n_thi <= p1_thi + ov_u)
 

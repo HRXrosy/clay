@@ -596,12 +596,12 @@ primitives:
     form: data
     freedom_effect: none
     pdk_binding: []
-    optional_binding: [active_space, well_to_opposite_active]
+    optional_binding: [active_space, well_to_opposite_active, grid, metal_width, metal_space]
     implementation: clay.learning.circuit_construct:placement_intents
     signature:
       inputs: {units: Units}
       optional_inputs: {symmetry: Symmetry}
-      params: [axis, soft_centre, centre_fixed_mode, co_cell_stack, mirror_pair_proximity, proximity_margin_active_spaces, net_proximity, net_proximity_max_fanout, net_proximity_weight, subcircuit_colocation_weight, passive_envelope, passive_overhang_ratio, aspect_ratio, aspect_min_ratio, aspect_max_ratio, circuit, spaces, pack]
+      params: [axis, soft_centre, centre_fixed_mode, co_cell_stack, mirror_pair_proximity, proximity_margin_active_spaces, net_proximity, net_proximity_max_fanout, net_proximity_weight, subcircuit_colocation_weight, passive_envelope, passive_overhang_ratio, aspect_ratio, aspect_min_ratio, aspect_max_ratio, routing_channel, routing_channel_tracks, routing_passive_gap_tracks, circuit, spaces, pack]
       output: PlacementIntents
     determinism: pure
     summary: >-

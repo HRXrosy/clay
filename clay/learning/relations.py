@@ -85,6 +85,14 @@ class RelationEffects:
     guard_ring_margin_factor: float = 1.0
     #: Contact pitch multiplier along tap bars in cut_space units (>= 1.0).
     guard_ring_contact_pitch_factor: float = 2.0
+    #: Inter-block routing-channel reservation mode ('off' or 'reserve').
+    routing_channel: str = "off"
+    #: Number of metal1 track pitches (metal_width + metal_space) reserved
+    #: between adjacent device-plane blocks when routing_channel='reserve'.
+    routing_channel_tracks: float = 1.0
+    #: Number of metal1 track pitches reserved as a bus corridor between the
+    #: active MOS core and framing passive pairs when passive_envelope='sandwich'.
+    routing_passive_gap_tracks: float = 2.0
 
     @property
     def soft_centre_unpaired(self) -> bool:
@@ -207,6 +215,11 @@ RELATIONS: Dict[str, Relation] = {
         effect=lambda d: ("guard_ring", d),
         default="off",
         summary="emit DRC-clean perimeter P-substrate guard ring and optional N-well ntap strips"),
+    "routing_channel": Relation(
+        decisions=("off", "reserve"),
+        effect=lambda d: ("routing_channel", d),
+        default="off",
+        summary="reserve PDK-scaled metal1 track pitches between device blocks and passive corridors"),
 }
 
 _FIELDS = {"enforce_mirror_pairs": "mirror_pairs", "axis_rule": "mirror_axis",
@@ -219,7 +232,8 @@ _FIELDS = {"enforce_mirror_pairs": "mirror_pairs", "axis_rule": "mirror_axis",
            "diff_pair_pattern": "diff_pair_pattern",
            "passive_envelope": "passive_envelope",
            "aspect_ratio": "aspect_ratio",
-           "guard_ring": "guard_ring"}
+           "guard_ring": "guard_ring",
+           "routing_channel": "routing_channel"}
 
 
 def relation_effects(library: Mapping[str, object]) -> RelationEffects:
@@ -304,6 +318,17 @@ def relation_effects(library: Mapping[str, object]) -> RelationEffects:
         if pf < 1.0:
             raise ValueError(f"guard_ring.contact_pitch_factor must be >= 1.0; got {pf!r}")
         values["guard_ring_contact_pitch_factor"] = pf
+    rc_cfg = stated.get("routing_channel", {})
+    if "tracks" in rc_cfg:
+        tr = float(rc_cfg["tracks"])
+        if tr < 0.0:
+            raise ValueError(f"routing_channel.tracks must be >= 0.0; got {tr!r}")
+        values["routing_channel_tracks"] = tr
+    if "passive_gap_tracks" in rc_cfg:
+        pg = float(rc_cfg["passive_gap_tracks"])
+        if pg < 0.0:
+            raise ValueError(f"routing_channel.passive_gap_tracks must be >= 0.0; got {pg!r}")
+        values["routing_passive_gap_tracks"] = pg
 
     return RelationEffects(**values)
 

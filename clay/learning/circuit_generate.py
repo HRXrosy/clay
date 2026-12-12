@@ -161,6 +161,9 @@ def assemble(circuit, library, pack, *, fold_target=None, axis=None, symmetry=No
         aspect_ratio=effects.aspect_ratio,
         aspect_min_ratio=effects.aspect_min_ratio,
         aspect_max_ratio=effects.aspect_max_ratio,
+        routing_channel=effects.routing_channel,
+        routing_channel_tracks=effects.routing_channel_tracks,
+        routing_passive_gap_tracks=effects.routing_passive_gap_tracks,
         circuit=circuit, spaces=spaces, pack=pack,
     )
     identity = chosen(spaces, {})
