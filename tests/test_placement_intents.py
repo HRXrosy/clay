@@ -164,3 +164,90 @@ MD2 tail inn tail vss nfet_01v8 W=2 L=0.15 nf=1
     # W=2000 nm per finger: learned=constant(1) puts 1 cut/segment; full_capacity puts 6 cuts/segment (SKY130 capacity)
     assert _sd_cut_counts(out_learned) == [1] * 11
     assert _sd_cut_counts(out_full) == [6] * 11
+
+
+HIER_WITH_DECOUP = """.subckt decoup top bot
+XC1 bot bot sky130_fd_pr__cap_mim_m3_1 W=6 L=2 MF=1 m=1
+XC2 top bot bot sky130_fd_pr__cap_var_lvt W=5.5 L=1.5 m=1
+.ends
+
+.subckt stage a b vdd vss
+M1 a b vdd vdd pfet_01v8 W=2 L=0.15 nf=2
+M2 a b vss vss nfet_01v8 W=1 L=0.15 nf=1
+.ends
+
+.subckt top inp inn outp outn vdd vss
+M1 on inp vss vss nfet_01v8 W=4 L=0.15 nf=2
+M2 op inn vss vss nfet_01v8 W=4 L=0.15 nf=2
+x1 outp on vdd vss stage
+x2 outn op vdd vss stage
+x3 on vss decoup
+x4 op vss decoup
+.ends
+"""
+
+
+def test_i12_i13_i7_subcircuit_isolation_co_cell_stack_and_pair_proximity(tmp_path: Path) -> None:
+    circuit = parse_spice(HIER_WITH_DECOUP, SKY)
+    sym = netlist_symmetry(circuit)
+    assert sym is not None
+    fingers = fold_devices(circuit, None, pack=SKY)
+
+    # Without I12: x3/XC2 and x4/XC2 merge into one 2-finger varactor chain;
+    # x1/M1 and x2/M1 merge into one 4-finger PMOS chain.
+    merged = diffusion_chains(fingers, sym, share=True, isolate_subcircuits=False)
+    var_merged = [c for c in merged if c.group[0] == "cap_var"]
+    assert len(var_merged) == 1 and var_merged[0].size == 2
+
+    # With I12: x3/XC2 and x4/XC2 split into a mirror pair of 1-finger varactors;
+    # x1 and x2 stay isolated as mirror pairs of their own subcircuits.
+    isolated = diffusion_chains(fingers, sym, share=True, isolate_subcircuits=True)
+    var_iso = [c for c in isolated if c.group[0] == "cap_var"]
+    assert len(var_iso) == 2 and all(c.size == 1 for c in var_iso)
+    assert any(c.mirror_of is not None for c in var_iso)
+
+    lib = copy.deepcopy(_library())
+    lib["relations"]["edge_dummies"] = {"decision": "enforce"}
+    lib["relations"]["contact_density"] = {"decision": "full_capacity"}
+    lib["relations"]["isolate_subcircuits"] = {"decision": "enforce"}
+    lib["relations"]["co_cell_stack"] = {"decision": "enforce"}
+    lib["relations"]["passive_orientation"] = {"decision": "free"}
+    lib["relations"]["mirror_pair_proximity"] = {"decision": "tight"}
+
+    eff = relation_effects(lib)
+    assert eff.isolate_subcircuits is True
+    assert eff.co_cell_stack is True
+    assert eff.passive_orientation == "free"
+    assert eff.mirror_pair_proximity == "tight"
+
+    out_gds = tmp_path / "hier_iter2.gds"
+    res = cg.generate_circuit(
+        circuit, lib, SKY, out_gds,
+        quick_seconds=5, final_seconds=10, workers=4,
+        axes=["horizontal"], fold_targets=[None],
+        orientation_search=True, max_rounds=1, log=lambda *_: None,
+    )
+    best = res["best"]
+    assert best["verification"]["passed"], best["verification"]["failed"]
+    assert best["area_matches_solver"]
+
+    # Verify in the actual materialized GDS that each MIM cap (capm) is centered
+    # over its co-cell varactor (tap) with matching long-axis aspect orientation!
+    lay = db.Layout()
+    lay.read(str(out_gds))
+    R = layout_regions(lay, SKY)
+    mims = [q.bbox() for q in R["capm"].each()]
+    var_taps = [q.bbox() for q in R["tap"].each()]
+    assert len(mims) == 2 and len(var_taps) == 2
+    for mb in mims:
+        mcx, mcy = 0.5 * (mb.left + mb.right), 0.5 * (mb.bottom + mb.top)
+        nearest = min(
+            var_taps,
+            key=lambda vb: abs(0.5 * (vb.left + vb.right) - mcx) + abs(0.5 * (vb.bottom + vb.top) - mcy),
+        )
+        vcx, vcy = 0.5 * (nearest.left + nearest.right), 0.5 * (nearest.bottom + nearest.top)
+        # MIM sits centered directly over its varactor well/tap footprint (within enclosure margin)
+        assert abs(mcx - vcx) <= 500
+        assert abs(mcy - vcy) <= 500
+        assert (mb.width() >= mb.height()) == (nearest.width() >= nearest.height())
+

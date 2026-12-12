@@ -105,12 +105,15 @@ def assemble(circuit, library, pack, *, fold_target=None, axis=None, symmetry=No
     effects = relation_effects(library)
     policy = effects.effective_contact_policy(library["contact_policies"].get(pack.pdk_id))
     keep_gates = orient and effects.keep_gates
+    gated_classes = ("mos",) if effects.passive_orientation == "free" else GATED
     sym = symmetry if effects.enforce_mirror_pairs else None
     fingers = fold_devices(circuit, fold_target, pack=pack)
     chains = diffusion_chains(fingers, sym, share=share,
-                              edge_dummies=effects.enforce_edge_dummies)
+                              edge_dummies=effects.enforce_edge_dummies,
+                              isolate_subcircuits=effects.isolate_subcircuits)
     index = _index()
-    units = placement_units(chains, circuit, sym, chain_classes=_chain_classes(index))
+    units = placement_units(chains, circuit, sym, chain_classes=_chain_classes(index),
+                            isolate_subcircuits=effects.isolate_subcircuits)
     held = {**(held or {}), "Pack": pack}
     if policy is not None:
         held["ContactPolicy"] = policy
@@ -129,14 +132,31 @@ def assemble(circuit, library, pack, *, fold_target=None, axis=None, symmetry=No
         maker = (index.table[constructors[u.cls]] if u.cls in constructors
                  else dispatch(index, "Row", u.cls))
         row = call(maker, {**held, u.kind: u.payload})
-        if u.cls in turn_classes and not orient:
-            row = turn(row, 1)
+        if u.well is not None:
+            row["well_domain"] = u.well
+        if not orient:
+            if u.cls in turn_classes:
+                row = turn(row, 1)
+                if u.well is not None:
+                    row["well_domain"] = u.well
+            elif (u.cls == "cap_var" and effects.co_cell_stack
+                  and effects.passive_orientation == "free"
+                  and "cap_mim" not in turn_classes):
+                # Align varactor horizontally to match non-turned horizontal MIM cap
+                row = turn(row, 1)
+                if u.well is not None:
+                    row["well_domain"] = u.well
         is_centred = sym is not None and axis is not None and u.self_symmetric and u.paired
         spaces[u.name] = block_space(
             u.name, u.cls, row, pack=pack, well=u.well, self_symmetric=u.self_symmetric,
-            sources=list(u.sources), keep_gates=keep_gates and u.cls in GATED,
+            sources=list(u.sources), keep_gates=keep_gates and u.cls in gated_classes,
             keep_axis_symmetry=orient and is_centred, orient=orient)
-    intents = placement_intents(units, sym, axis=axis, soft_centre=effects.soft_centre_unpaired)
+    intents = placement_intents(
+        units, sym, axis=axis, soft_centre=effects.soft_centre_unpaired,
+        co_cell_stack=effects.co_cell_stack,
+        mirror_pair_proximity=effects.mirror_pair_proximity,
+        spaces=spaces, pack=pack,
+    )
     identity = chosen(spaces, {})
     return {"fingers": fingers, "chains": chains, "units": units, "spaces": spaces,
             "rows": {n: v.row for n, v in identity.items()},

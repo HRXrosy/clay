@@ -63,6 +63,14 @@ def is_dummy_finger(f: Finger) -> bool:
     return f.cls == "mos" and f.source == f.drain
 
 
+def subcircuit_scope(device_name: str) -> str:
+    """Hierarchical parent subcircuit instance path of a flattened device name.
+
+    Returns ``""`` for top-level / flat devices without ``/``.
+    """
+    return device_name.rsplit("/", 1)[0] if "/" in device_name else ""
+
+
 @dataclass(frozen=True)
 class Chain:
     name: str
@@ -495,7 +503,8 @@ def _symmetric_trail(comp, sym, by_key):
 
 def diffusion_chains(fingers: Sequence[Finger], symmetry=None, *,
                      max_fingers: Optional[int] = None, share: bool = True,
-                     edge_dummies: bool = True) -> Tuple[Chain, ...]:
+                     edge_dummies: bool = True,
+                     isolate_subcircuits: bool = False) -> Tuple[Chain, ...]:
     """Chains covering every finger exactly once (see module docstring).
 
     ``share=False`` gives every device its own chain (fingers of one device
@@ -506,11 +515,16 @@ def diffusion_chains(fingers: Sequence[Finger], symmetry=None, *,
     (``source == drain``) are placed on the outer endpoints of compatible
     active diffusion chains rather than buried in the chain interior or split
     away as orphan single-finger islands.
+
+    ``isolate_subcircuits=True``: respect SPICE ``.subckt`` instance boundaries
+    so devices from distinct hierarchical instances never merge into one shared
+    diffusion chain (symmetric subcircuit instances still emit mirror chain pairs).
     """
     by_key = {f.key: f for f in fingers}
     groups: Dict[Tuple, List[Finger]] = {}
     for f in fingers:
-        groups.setdefault(f.group, []).append(f)
+        gkey = (f.group, subcircuit_scope(f.device)) if isolate_subcircuits else f.group
+        groups.setdefault(gkey, []).append(f)
     chains: List[Chain] = []
     names = count()
     done = set()

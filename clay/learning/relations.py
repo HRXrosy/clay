@@ -38,6 +38,17 @@ class RelationEffects:
     #: Contact policy source: 'learned' (from library) or 'full_capacity' (fill
     #: every diffusion segment to its PDK-legal contact capacity).
     contact_density: str = "learned"
+    #: Keep diffusion chains and varactor well islands inside their SPICE
+    #: subcircuit instance boundaries.
+    isolate_subcircuits: bool = False
+    #: Align multi-plane blocks belonging to the same subcircuit instance
+    #: (e.g. MIM cap stacked centered over its co-cell varactor).
+    co_cell_stack: bool = False
+    #: Whether passive varactors (cap_var) may rotate independently of MOS gate
+    #: direction ('locked_with_gates' or 'free').
+    passive_orientation: str = "locked_with_gates"
+    #: Mirrored MOS pair proximity constraint ('off', 'soft', or 'tight').
+    mirror_pair_proximity: str = "off"
 
     def axes(self) -> Tuple[str, ...]:
         """Axis candidates (absolute directions) implied by ``axis_rule``."""
@@ -98,11 +109,34 @@ RELATIONS: Dict[str, Relation] = {
         effect=lambda d: ("contact_density", d),
         default="learned",
         summary="diffusion contact rows: learned policy or full width capacity"),
+    "isolate_subcircuits": Relation(
+        decisions=("enforce", "off"),
+        effect=lambda d: ("isolate_subcircuits", d == "enforce"),
+        default=False,
+        summary="do not merge diffusion chains or decoupling wells across distinct subcircuit instances"),
+    "co_cell_stack": Relation(
+        decisions=("enforce", "off"),
+        effect=lambda d: ("co_cell_stack", d == "enforce"),
+        default=False,
+        summary="center- and aspect-align multi-plane blocks belonging to the same subcircuit instance"),
+    "passive_orientation": Relation(
+        decisions=("locked_with_gates", "free"),
+        effect=lambda d: ("passive_orientation", d),
+        default="locked_with_gates",
+        summary="whether cap_var passive devices may rotate 90 degrees independently of MOS gates"),
+    "mirror_pair_proximity": Relation(
+        decisions=("off", "soft", "tight"),
+        effect=lambda d: ("mirror_pair_proximity", d),
+        default="off",
+        summary="keep mirrored MOS pair blocks close across the symmetry axis"),
 }
 
 _FIELDS = {"enforce_mirror_pairs": "mirror_pairs", "axis_rule": "mirror_axis",
            "soft_centre_unpaired": "centre_fixed_devices", "keep_gates": "uniform_gate_orientation",
-           "enforce_edge_dummies": "edge_dummies", "contact_density": "contact_density"}
+           "enforce_edge_dummies": "edge_dummies", "contact_density": "contact_density",
+           "isolate_subcircuits": "isolate_subcircuits", "co_cell_stack": "co_cell_stack",
+           "passive_orientation": "passive_orientation",
+           "mirror_pair_proximity": "mirror_pair_proximity"}
 
 
 def relation_effects(library: Mapping[str, object]) -> RelationEffects:

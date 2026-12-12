@@ -96,8 +96,30 @@ def _mirror_pairs(ctx, pairs):
 def _centred(ctx, centred):
     if ctx.axis_var is None:
         return
+    # Check if all centred blocks share a single constant centre-sum parity.
+    # When they do (e.g. symmetric vertical-axis chains), enforce exact equality
+    # so existing models remain bit-identical. When blocks have mixed grid
+    # parities (e.g. heterogeneous-width chains on a horizontal axis), exact
+    # equality is mathematically impossible on the manufacturing grid; snap
+    # axis_var to even doubled-grid coordinates and allow <=1 (half a grid step).
+    along = ctx.along
+    parities = set()
+    has_variants = False
     for n in centred:
-        ctx.m.Add(ctx.centre2(n) == ctx.axis_var)
+        if n in ctx.sel:
+            has_variants = True
+            break
+        box = ctx.variants[n][0]["outer"]
+        parities.add((box[along] + box[along + 2]) & 1)
+    if not has_variants and len(parities) <= 1:
+        for n in centred:
+            ctx.m.Add(ctx.centre2(n) == ctx.axis_var)
+        return
+    axis_half = ctx.m.NewIntVar(-ctx.big // 2, ctx.big // 2, "axis_half")
+    ctx.m.Add(ctx.axis_var == 2 * axis_half)
+    for i, n in enumerate(centred):
+        dev = ctx.m.NewIntVar(0, 1, f"cpar_{i}")
+        ctx.m.AddAbsEquality(dev, ctx.centre2(n) - ctx.axis_var)
 
 
 def _soft_centred(ctx, soft_centred):
@@ -126,8 +148,69 @@ def _max_separation(ctx, limits):
         m.Add(dx + dy <= 2 * (int(dist) // ctx.grid))
 
 
+def _co_cell_aspect(ctx, pairs):
+    """``(a, b)``: two multi-plane blocks from one subcircuit pick matching
+    long-axis orientation (both horizontal or both vertical)."""
+    m, sel, variants = ctx.m, ctx.sel, ctx.variants
+    for a, b in pairs:
+        va, vb = variants[a], variants[b]
+
+        def _is_horiz(entry):
+            box = entry["outer"]
+            return (box[2] - box[0]) >= (box[3] - box[1])
+
+        ha = [_is_horiz(e) for e in va]
+        hb = [_is_horiz(e) for e in vb]
+        if a not in sel and b not in sel:
+            if ha[0] != hb[0]:
+                raise ValueError(f"co_cell_aspect: fixed blocks {a!r} and {b!r} have mismatched orientation")
+            continue
+        expr_a = (1 if ha[0] else 0) if a not in sel else sum(
+            s for s, h in zip(sel[a], ha) if h
+        )
+        expr_b = (1 if hb[0] else 0) if b not in sel else sum(
+            s for s, h in zip(sel[b], hb) if h
+        )
+        m.Add(expr_a == expr_b)
+
+
+def _co_cell_align(ctx, pairs):
+    """``(a, b)``: align outer-box centres of two different-plane blocks from
+    the same subcircuit instance to within half a manufacturing grid step
+    (``<= 1`` in doubled grid coordinates, handling odd/even width parity)."""
+    m, xs, ys, off = ctx.m, ctx.xs, ctx.ys, ctx.off
+    for i, (a, b) in enumerate(pairs):
+        cx_a = 2 * xs[a] + off(a, "outer", 0) + off(a, "outer", 2)
+        cx_b = 2 * xs[b] + off(b, "outer", 0) + off(b, "outer", 2)
+        cy_a = 2 * ys[a] + off(a, "outer", 1) + off(a, "outer", 3)
+        cy_b = 2 * ys[b] + off(b, "outer", 1) + off(b, "outer", 3)
+        dx = m.NewIntVar(0, 1, f"ccx_{i}")
+        dy = m.NewIntVar(0, 1, f"ccy_{i}")
+        m.AddAbsEquality(dx, cx_a - cx_b)
+        m.AddAbsEquality(dy, cy_a - cy_b)
+
+
+def _pair_proximity(ctx, pairs):
+    """``(a, b)``: soft cost minimising Manhattan centre-to-centre distance
+    between mirrored matched blocks in stage 2."""
+    m, xs, ys, off = ctx.m, ctx.xs, ctx.ys, ctx.off
+    for i, (a, b) in enumerate(pairs):
+        cx_a = 2 * xs[a] + off(a, "outer", 0) + off(a, "outer", 2)
+        cx_b = 2 * xs[b] + off(b, "outer", 0) + off(b, "outer", 2)
+        cy_a = 2 * ys[a] + off(a, "outer", 1) + off(a, "outer", 3)
+        cy_b = 2 * ys[b] + off(b, "outer", 1) + off(b, "outer", 3)
+        dx = m.NewIntVar(0, 4 * ctx.big, f"ppx_{i}")
+        dy = m.NewIntVar(0, 4 * ctx.big, f"ppy_{i}")
+        m.AddAbsEquality(dx, cx_a - cx_b)
+        m.AddAbsEquality(dy, cy_a - cy_b)
+        ctx.soft_terms.append(dx)
+        ctx.soft_terms.append(dy)
+
+
 register(ConstraintKind("ties", "variants", 0, _ties,
                         "mirror pair: the two blocks choose the same variant index"))
+register(ConstraintKind("co_cell_aspect", "variants", 0, _co_cell_aspect,
+                        "co-cell multi-plane blocks match long-axis orientation"))
 register(ConstraintKind("mirror_pairs", "placement", 0, _mirror_pairs,
                         "mirror pair: centres symmetric about the axis, aligned across it"))
 register(ConstraintKind("centred", "placement", 0, _centred,
@@ -136,6 +219,10 @@ register(ConstraintKind("soft_centred", "placement", 2, _soft_centred,
                         "distance of the block centre to the axis, minimised after area"))
 register(ConstraintKind("max_separation", "placement", 0, _max_separation,
                         "two blocks' centres within a Manhattan distance (matching)"))
+register(ConstraintKind("co_cell_align", "placement", 0, _co_cell_align,
+                        "co-cell multi-plane blocks centre-aligned to manufacturing grid"))
+register(ConstraintKind("pair_proximity", "placement", 2, _pair_proximity,
+                        "soft Manhattan proximity between mirrored matched blocks"))
 
 
 __all__ = ["ConstraintKind", "REGISTRY", "BUILTIN_ORDER", "PHASES", "register", "run_phase"]

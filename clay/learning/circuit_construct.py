@@ -26,6 +26,7 @@ from typing import Any, List, Mapping, Optional, Sequence, Tuple
 from clay.layout.synth.area_placement import solve_blocks
 from clay.learning.action_space import solver_blocks, ties
 from clay.learning.contact_primitives import build_row, contact_plan_from_policy
+from clay.learning.diffusion_chains import subcircuit_scope
 
 _Dev = namedtuple("_Dev", "name model w_nm l_nm")
 
@@ -118,7 +119,19 @@ class Unit:
     order: float
 
 
-def placement_units(chains, circuit, symmetry=None, *, chain_classes) -> Tuple[Unit, ...]:
+def _unit_well(cls: str, well: Optional[str], sources: Sequence[str], *, isolate_subcircuits: bool) -> Optional[str]:
+    if well is None or not isolate_subcircuits or cls != "cap_var":
+        return well
+    scopes = {subcircuit_scope(s) for s in sources}
+    if len(scopes) == 1:
+        sc = next(iter(scopes))
+        if sc:
+            return f"{well}@{sc}"
+    return well
+
+
+def placement_units(chains, circuit, symmetry=None, *, chain_classes,
+                    isolate_subcircuits: bool = False) -> Tuple[Unit, ...]:
     """Units in build order: chains, then their mirror chains, then every
     device whose class is not built as a chain, each followed by its mirror
     mate. ``symmetry`` is the netlist symmetry the construction enforces
@@ -127,15 +140,17 @@ def placement_units(chains, circuit, symmetry=None, *, chain_classes) -> Tuple[U
     for i, ch in enumerate(chains):
         if ch.mirror_of:
             continue
-        devices = {f.device for f in ch.fingers}
+        devices = tuple(sorted({f.device for f in ch.fingers}))
         paired = symmetry is not None and any(symmetry.mate(d) != d for d in devices)
+        well = _unit_well(ch.group[0], ch.group[5], devices, isolate_subcircuits=isolate_subcircuits)
         units.append(Unit(ch.name, ch.group[0], "Chain", ch, None, ch.self_symmetric, paired,
-                          ch.group[5], tuple(sorted(devices)), float(i)))
+                          well, devices, float(i)))
     for i, ch in enumerate(chains):
         if ch.mirror_of:
+            devices = tuple(sorted({f.device for f in ch.fingers}))
+            well = _unit_well(ch.group[0], ch.group[5], devices, isolate_subcircuits=isolate_subcircuits)
             units.append(Unit(ch.name, ch.group[0], "Chain", ch, ch.mirror_of, ch.self_symmetric,
-                              True, ch.group[5],
-                              tuple(sorted({f.device for f in ch.fingers})), float(i)))
+                              True, well, devices, float(i)))
     built = {u.name for u in units}
     k = len(chains)
     for d in circuit.devices:
@@ -167,17 +182,23 @@ class PlacementIntents:
 
 
 def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
-                      soft_centre=True) -> PlacementIntents:
-    """Mirror pairs, hard-centred and soft-centred units about ``axis``.
+                      soft_centre=True, co_cell_stack: bool = False,
+                      mirror_pair_proximity: str = "off",
+                      spaces=None, pack=None) -> PlacementIntents:
+    """Mirror pairs, hard-centred and soft-centred units about ``axis``, plus
+    optional co-cell multi-plane stacking (I13) and mirror-pair proximity (I7).
 
-    With no enforced symmetry or no axis there is nothing to honour. Otherwise,
-    in ``order``: a mirror unit pairs with its source; a self-symmetric unit
-    whose devices have mates is centred on the axis; a unit without mates is
-    softly centred (``soft_centre``, the learned ``centre_fixed_devices``).
+    With no enforced symmetry or no axis there is nothing to honour about the
+    axis. Otherwise, in ``order``: a mirror unit pairs with its source; a
+    self-symmetric unit whose devices have mates is centred on the axis; a unit
+    without mates is softly centred (``soft_centre``, the learned
+    ``centre_fixed_devices``).
     """
     pairs: List[Tuple[str, str]] = []
     centred: List[str] = []
     soft: List[str] = []
+    extra: Dict[str, Any] = {}
+    by_name = {u.name: u for u in units}
     if symmetry is not None and axis is not None:
         for u in sorted(units, key=lambda u: u.order):
             if u.mirror_of:
@@ -186,7 +207,54 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
                 centred.append(u.name)
             elif not u.paired and soft_centre:
                 soft.append(u.name)
-    return PlacementIntents(pairs, centred, soft)
+
+    if co_cell_stack and spaces is not None:
+        by_scope: Dict[str, List[Unit]] = {}
+        for u in sorted(units, key=lambda u: u.order):
+            scopes = {subcircuit_scope(s) for s in u.sources}
+            if len(scopes) == 1:
+                sc = next(iter(scopes))
+                if sc:
+                    by_scope.setdefault(sc, []).append(u)
+        align_pairs: List[Tuple[str, str]] = []
+        for sc in sorted(by_scope):
+            members = by_scope[sc]
+            planes = {spaces[u.name].variants[0].block.plane for u in members}
+            if len(planes) < 2:
+                continue
+            dev_units = [u for u in members if spaces[u.name].variants[0].block.plane == "device"]
+            other_units = [u for u in members if spaces[u.name].variants[0].block.plane != "device"]
+            if len(dev_units) == 1:
+                anchor = dev_units[0].name
+                for o in other_units:
+                    align_pairs.append((anchor, o.name))
+        if align_pairs:
+            extra["co_cell_align"] = align_pairs
+            extra["co_cell_aspect"] = list(align_pairs)
+
+    if mirror_pair_proximity in ("soft", "tight") and pairs:
+        mos_pairs = [
+            (a, b) for a, b in pairs
+            if by_name[a].cls == "mos" and by_name[b].cls == "mos"
+        ]
+        if mos_pairs:
+            extra["pair_proximity"] = mos_pairs
+            if mirror_pair_proximity == "tight" and spaces is not None and pack is not None:
+                along = 0 if axis == "vertical" else 1
+                margin = 4 * pack.nm("active_space")
+                limits = []
+                for a, b in mos_pairs:
+                    blk_a = spaces[a].variants[0].block
+                    box = blk_a.outer
+                    span = max(
+                        (v.block.outer[along + 2] - v.block.outer[along])
+                        for v in spaces[a].variants
+                    )
+                    max_dist = span + 2 * blk_a.halo + margin
+                    limits.append((a, b, max_dist))
+                extra["max_separation"] = limits
+
+    return PlacementIntents(pairs, centred, soft, extra=extra)
 
 
 def place_blocks(spaces, intents, *, pack, axis=None, seconds, workers=8, hint=None,
