@@ -124,12 +124,12 @@ def assemble(circuit, library, pack, *, fold_target=None, axis=None, symmetry=No
     if style is not None:
         held["ResistorStyle"] = style
     constructors = dict(constructors or {})
-    mirror_axis = "y" if axis == "vertical" else "x"
     spaces = {}
     for u in units:
         if u.mirror_of:
+            unit_m_axis = effects.unit_mirror_axis(u.cls, axis)
             spaces[u.name] = mirror_space(u.name, spaces[u.mirror_of], pack=pack,
-                                          axis=mirror_axis, net_map=sym.net_map, well=u.well,
+                                          axis=unit_m_axis, net_map=sym.net_map, well=u.well,
                                           sources=list(u.sources))
             continue
         maker = (index.table[constructors[u.cls]] if u.cls in constructors
@@ -164,6 +164,11 @@ def assemble(circuit, library, pack, *, fold_target=None, axis=None, symmetry=No
         routing_channel=effects.routing_channel,
         routing_channel_tracks=effects.routing_channel_tracks,
         routing_passive_gap_tracks=effects.routing_passive_gap_tracks,
+        cmos_row_stack=effects.cmos_row_stack,
+        cmos_row_gap_tracks=effects.cmos_row_gap_tracks,
+        signal_flow=effects.signal_flow,
+        signal_flow_weight=effects.signal_flow_weight,
+        signal_flow_hard_gap=effects.signal_flow_hard_gap,
         circuit=circuit, spaces=spaces, pack=pack,
     )
     identity = chosen(spaces, {})

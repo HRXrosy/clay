@@ -601,7 +601,7 @@ primitives:
     signature:
       inputs: {units: Units}
       optional_inputs: {symmetry: Symmetry}
-      params: [axis, soft_centre, centre_fixed_mode, co_cell_stack, mirror_pair_proximity, proximity_margin_active_spaces, net_proximity, net_proximity_max_fanout, net_proximity_weight, subcircuit_colocation_weight, passive_envelope, passive_overhang_ratio, aspect_ratio, aspect_min_ratio, aspect_max_ratio, routing_channel, routing_channel_tracks, routing_passive_gap_tracks, circuit, spaces, pack]
+      params: [axis, soft_centre, centre_fixed_mode, co_cell_stack, mirror_pair_proximity, proximity_margin_active_spaces, net_proximity, net_proximity_max_fanout, net_proximity_weight, subcircuit_colocation_weight, passive_envelope, passive_overhang_ratio, aspect_ratio, aspect_min_ratio, aspect_max_ratio, routing_channel, routing_channel_tracks, routing_passive_gap_tracks, cmos_row_stack, cmos_row_gap_tracks, signal_flow, signal_flow_weight, signal_flow_hard_gap, circuit, spaces, pack]
       output: PlacementIntents
     determinism: pure
     summary: >-

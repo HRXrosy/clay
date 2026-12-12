@@ -20,6 +20,7 @@ the classification's ``dispatch`` entry for the unit's device class.
 from __future__ import annotations
 
 from collections import namedtuple
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
@@ -196,6 +197,69 @@ def _unit_nets(unit: Unit, circuit) -> frozenset:
     return frozenset()
 
 
+def _signal_flow_ranks(units: Sequence[Unit], circuit) -> Dict[str, int]:
+    """Infer topological signal-flow stage ranks purely from SPICE port/pin
+    connectivity (zero hardcoded net/device names).
+
+    Primary inputs are circuit ports that drive MOS gates and are neither S/D
+    nor bulk rails. BFS propagates from each active (non-dummy) MOS gate to
+    its non-rail S/D terminals. Returns ``{}`` when fewer than two distinct
+    ranks exist (graceful no-op on symmetric loops or single-stage circuits).
+    """
+    if circuit is None or not getattr(circuit, "ports", ()):
+        return {}
+    gate_nets = set()
+    sd_nets = set()
+    bulk_nets = set()
+    for d in circuit.devices:
+        if d.cls == "mos":
+            gate_nets.add(d.net("g"))
+            sd_nets.add(d.net("s"))
+            sd_nets.add(d.net("d"))
+            bulk_nets.add(d.net("b"))
+    primary_inputs = sorted(
+        p for p in circuit.ports
+        if p in gate_nets and p not in sd_nets and p not in bulk_nets
+    )
+    if not primary_inputs:
+        return {}
+    gate_to_out: Dict[str, set] = defaultdict(set)
+    for d in circuit.devices:
+        if d.cls != "mos" or d.net("s") == d.net("d"):
+            continue
+        g = d.net("g")
+        for term in ("s", "d"):
+            sn = d.net(term)
+            if sn not in bulk_nets and sn != g:
+                gate_to_out[g].add(sn)
+    net_rank: Dict[str, int] = {n: 0 for n in primary_inputs}
+    q = deque(primary_inputs)
+    while q:
+        n = q.popleft()
+        r = net_rank[n]
+        for nxt in sorted(gate_to_out.get(n, ())):
+            if nxt not in net_rank:
+                net_rank[nxt] = r + 1
+                q.append(nxt)
+    devs = {d.name: d for d in circuit.devices}
+    unit_ranks: Dict[str, int] = {}
+    for u in units:
+        if u.cls != "mos":
+            continue
+        ranks = [
+            net_rank[devs[src].net("g")]
+            for src in u.sources
+            if src in devs and devs[src].cls == "mos"
+            and devs[src].net("s") != devs[src].net("d")
+            and devs[src].net("g") in net_rank
+        ]
+        if ranks:
+            unit_ranks[u.name] = min(ranks)
+    if len(set(unit_ranks.values())) < 2:
+        return {}
+    return unit_ranks
+
+
 def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
                       soft_centre=True, centre_fixed_mode: Optional[str] = None,
                       co_cell_stack: bool = False,
@@ -213,6 +277,11 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
                       routing_channel: str = "off",
                       routing_channel_tracks: float = 1.0,
                       routing_passive_gap_tracks: float = 2.0,
+                      cmos_row_stack: str = "off",
+                      cmos_row_gap_tracks: float = 0.0,
+                      signal_flow: str = "off",
+                      signal_flow_weight: int = 2,
+                      signal_flow_hard_gap: int = 2,
                       circuit=None, spaces=None, pack=None) -> PlacementIntents:
     """Mirror pairs, hard-centred and soft-centred units about ``axis``, plus
     optional co-cell multi-plane stacking (I13), mirror-pair proximity (I7),
@@ -326,6 +395,39 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
             raw_corr = int(round(float(routing_passive_gap_tracks) * track_pitch))
             passive_corridor_nm = ((raw_corr + g - 1) // g) * g
 
+    # I17: CMOS polarity stratification (PMOS upper/lower band vs NMOS band)
+    # with automatic coordination when axis == 'horizontal': same-polarity MOS
+    # mirror pairs cannot straddle a horizontal axis AND sit in one polarity
+    # row, so they are automatically promoted to horizontal row-aligned pairs
+    # while framing passives keep their top/bottom mirror symmetry.
+    if cmos_row_stack in ("pmos_top", "nmos_top"):
+        pmos_names = tuple(u.name for u in ordered if u.cls == "mos" and u.well is not None)
+        nmos_names = tuple(u.name for u in ordered if u.cls == "mos" and u.well is None)
+        if pmos_names and nmos_names:
+            row_gap_nm = 0
+            if cmos_row_gap_tracks > 0.0 and pack is not None:
+                g = pack.nm("grid")
+                tp = pack.nm("metal_width") + pack.nm("metal_space")
+                row_gap_nm = ((int(round(float(cmos_row_gap_tracks) * tp)) + g - 1) // g) * g
+            upper = pmos_names if cmos_row_stack == "pmos_top" else nmos_names
+            lower = nmos_names if cmos_row_stack == "pmos_top" else pmos_names
+            extra["polarity_bands"] = (upper, lower, row_gap_nm)
+            if axis == "horizontal":
+                row_pairs: List[Tuple[str, str]] = []
+                kept_pairs: List[Tuple[str, str]] = []
+                for a, b in pairs:
+                    if by_name[a].cls == "mos" and by_name[b].cls == "mos":
+                        row_pairs.append((a, b))
+                    else:
+                        kept_pairs.append((a, b))
+                pairs = kept_pairs
+                if row_pairs:
+                    extra["row_aligned_pairs"] = row_pairs
+                # Horizontal axis belongs to framing passives; MOS blocks sit
+                # in their polarity bands rather than on y == axis.
+                centred = [n for n in centred if by_name[n].cls != "mos"]
+                soft = [n for n in soft if by_name[n].cls != "mos"]
+
     if passive_envelope == "sandwich" and axis is not None and pairs and spaces is not None:
         mos_names = tuple(u.name for u in ordered if u.cls == "mos")
         if mos_names:
@@ -371,6 +473,39 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
 
     if aspect_ratio == "bounded":
         extra["aspect_ratio"] = (float(aspect_min_ratio), float(aspect_max_ratio))
+
+    # I18: Directed port-to-port topological signal-flow progression
+    if signal_flow in ("left_to_right", "right_to_left", "bottom_to_top", "top_to_bottom"):
+        unit_ranks = _signal_flow_ranks(ordered, circuit)
+        if unit_ranks:
+            coord_axis = 0 if signal_flow in ("left_to_right", "right_to_left") else 1
+            direction = 1 if signal_flow in ("left_to_right", "bottom_to_top") else -1
+            # Never emit hard ordering along the same coordinate as active
+            # mirror pairs (prevents conflicts with vertical left-right mirror).
+            mirror_on_same_axis = (
+                (axis == "vertical" and coord_axis == 0)
+                or (axis == "horizontal" and coord_axis == 1)
+            )
+            mirror_members = {n for p in pairs for n in p} if mirror_on_same_axis else set()
+            ranked_names = sorted(unit_ranks, key=lambda n: (unit_ranks[n], by_name[n].order))
+            hard_pairs: List[Tuple[str, str]] = []
+            soft_pairs: List[Tuple[str, str]] = []
+            for i, u_name in enumerate(ranked_names):
+                ru = unit_ranks[u_name]
+                for v_name in ranked_names[i + 1:]:
+                    rv = unit_ranks[v_name]
+                    diff = rv - ru
+                    if diff <= 0:
+                        continue
+                    if (signal_flow_hard_gap > 0 and diff >= signal_flow_hard_gap
+                            and u_name not in mirror_members and v_name not in mirror_members):
+                        hard_pairs.append((u_name, v_name))
+                    elif diff == 1 or signal_flow_hard_gap == 0:
+                        soft_pairs.append((u_name, v_name))
+            if hard_pairs or soft_pairs:
+                extra["signal_flow_order"] = (
+                    coord_axis, direction, hard_pairs, soft_pairs, int(signal_flow_weight)
+                )
 
     return PlacementIntents(pairs, centred, soft, extra=extra, routing_halo_nm=routing_halo_nm)
 

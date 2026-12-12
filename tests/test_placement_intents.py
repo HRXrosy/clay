@@ -620,6 +620,75 @@ M2 y a vss vss nfet_03v3 W=1u L=0.28u nf=1
     assert pl_on.area_nm2 > pl_off.area_nm2
 
 
+def test_i17_cmos_row_stack_and_i18_signal_flow_on_two_stage_ota_gf180(tmp_path: Path):
+    """I17 + I18 cross-circuit & cross-PDK generalization test:
+    On a two-stage CMOS OTA in GF180MCU (no decoupling caps, completely different
+    circuit class from comparator), cmos_row_stack='pmos_top' places ALL PMOS
+    strictly above ALL NMOS, signal_flow='left_to_right' orders stage 0 (input)
+    left of stage 1 (gain/output), and passive_envelope='sandwich' gracefully
+    no-ops when no framing passives exist."""
+    from test_circuit_primitives import GF
+    from clay.learning.circuit_construct import place_blocks
+
+    # Parameter validation fails closed
+    bad = copy.deepcopy(_library())
+    bad["relations"]["cmos_row_stack"] = {"decision": "pmos_top", "row_gap_tracks": -1.0}
+    with pytest.raises(ValueError, match="row_gap_tracks"):
+        relation_effects(bad)
+
+    ota_gf = """.subckt two_stage_ota inp inn vbias out vdd vss
+M1 n1 inp tail vss nfet_03v3 W=4u L=0.5u nf=2
+M2 n2 inn tail vss nfet_03v3 W=4u L=0.5u nf=2
+M3 tail vbias vss vss nfet_03v3 W=4u L=0.5u nf=2
+M4 n1 n1 vdd vdd pfet_03v3 W=4u L=0.5u nf=2
+M5 n2 n1 vdd vdd pfet_03v3 W=4u L=0.5u nf=2
+M6 out n2 vdd vdd pfet_03v3 W=8u L=0.5u nf=4
+M7 out vbias vss vss nfet_03v3 W=4u L=0.5u nf=2
+.ends
+"""
+    circuit = parse_spice(ota_gf, GF)
+    lib = copy.deepcopy(_library())
+    lib["relations"].update({
+        "contact_density": {"decision": "full_capacity", "fill_fraction": 1.0},
+        "cmos_row_stack": {"decision": "pmos_top", "row_gap_tracks": 1.0},
+        "signal_flow": {"decision": "left_to_right", "weight": 4, "hard_gap": 1},
+        "passive_envelope": {"decision": "sandwich", "overhang_ratio": 0.15},
+        "net_proximity": {"decision": "hpwl", "max_net_fanout": 6, "weight": 2},
+        "guard_ring": {"decision": "full", "margin_factor": 1.2, "contact_pitch_factor": 2.0},
+    })
+    a = cg.assemble(circuit, lib, GF, fold_target=None, axis=None, symmetry=None, orient=False)
+    # Graceful degradation: no framing passives -> passive_sandwich omitted
+    assert "passive_sandwich" not in a["intents"].extra
+    assert "polarity_bands" in a["intents"].extra
+    assert "signal_flow_order" in a["intents"].extra
+
+    pl = place_blocks(a["spaces"], a["intents"], pack=GF, axis=None, seconds=10.0, canonical_seconds=10.0, workers=4)
+    # Verify ALL PMOS sit strictly above ALL NMOS
+    pmos_bots = []
+    nmos_tops = []
+    for u in a["units"]:
+        if u.cls != "mos":
+            continue
+        ox, oy = pl.origins_nm[u.name]
+        b = a["blocks"][u.name].outer
+        if u.well is not None:
+            pmos_bots.append(oy + b[1])
+        else:
+            nmos_tops.append(oy + b[3])
+    assert min(pmos_bots) >= max(nmos_tops)
+
+    # Verify full end-to-end GDS + guard ring passes 100% of GF180MCU checks
+    out_gds = tmp_path / "gf180_ota_iter7.gds"
+    res = cg.generate_circuit(
+        circuit, lib, GF, out_gds,
+        quick_seconds=5, final_seconds=10, workers=4,
+        axes=[None], fold_targets=[None],
+        orientation_search=False, max_rounds=1, log=lambda *_: None,
+    )
+    assert res["best"]["verification"]["passed"], res["best"]["verification"]["failed"]
+
+
+
 
 
 

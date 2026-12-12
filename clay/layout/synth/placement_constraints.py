@@ -295,6 +295,70 @@ def _aspect_ratio(ctx, bounds):
     ctx.m.Add(scale * ctx.width <= hi_i * ctx.height)
 
 
+def _polarity_bands(ctx, spec):
+    """``(upper_blocks, lower_blocks, gap_nm)``: stratify two block sets across
+    one shared horizontal split ``y_split`` (pure linear inequalities, zero
+    Booleans). Gracefully no-ops if either set is empty."""
+    if not spec:
+        return
+    upper_blocks, lower_blocks, gap_nm = spec
+    if not upper_blocks or not lower_blocks:
+        return
+    m, coord = ctx.m, ctx.coord
+    gap_u = -(-int(gap_nm) // ctx.grid) if gap_nm > 0 else 0
+    y_split = m.NewIntVar(0, ctx.big, "ysplit")
+    for n in lower_blocks:
+        m.Add(coord(n, "outer", 3) <= y_split)
+    for n in upper_blocks:
+        m.Add(y_split + gap_u <= coord(n, "outer", 1))
+
+
+def _row_aligned_pairs(ctx, pairs):
+    """``(a, b)``: align outer-box Y centres of two matched blocks in the same
+    horizontal polarity band (to within half a grid step, pure linear)."""
+    m, ys, off = ctx.m, ctx.ys, ctx.off
+    for a, b in pairs:
+        cy_a = 2 * ys[a] + off(a, "outer", 1) + off(a, "outer", 3)
+        cy_b = 2 * ys[b] + off(b, "outer", 1) + off(b, "outer", 3)
+        m.Add(cy_a - cy_b <= 1)
+        m.Add(cy_b - cy_a <= 1)
+
+
+def _signal_flow_order(ctx, spec):
+    """``(coord_axis, direction, hard_pairs, soft_pairs, weight)``: monotonic
+    signal-flow ordering along X (``coord_axis=0``) or Y (``coord_axis=1``).
+
+    ``direction=+1`` enforces ``c(early) <= c(late)`` (left-to-right or
+    bottom-to-top); ``direction=-1`` enforces the reverse. Pure linear
+    inequalities with zero Booleans.
+    """
+    if not spec:
+        return
+    coord_axis, direction, hard_pairs, soft_pairs, weight = spec
+    m, off = ctx.m, ctx.off
+    pos = ctx.xs if coord_axis == 0 else ctx.ys
+
+    def centre(n):
+        return 2 * pos[n] + off(n, "outer", coord_axis) + off(n, "outer", coord_axis + 2)
+
+    for u, v in hard_pairs:
+        cu, cv = centre(u), centre(v)
+        if direction > 0:
+            m.Add(cu <= cv)
+        else:
+            m.Add(cv <= cu)
+
+    if int(weight) > 0:
+        for i, (u, v) in enumerate(soft_pairs):
+            cu, cv = centre(u), centre(v)
+            viol = m.NewIntVar(0, 4 * ctx.big, f"sfv_{i}")
+            if direction > 0:
+                m.Add(viol >= cu - cv)
+            else:
+                m.Add(viol >= cv - cu)
+            ctx.soft_terms.append(int(weight) * viol)
+
+
 register(ConstraintKind("ties", "variants", 0, _ties,
                         "mirror pair: the two blocks choose the same variant index"))
 register(ConstraintKind("co_cell_aspect", "variants", 0, _co_cell_aspect,
@@ -317,6 +381,12 @@ register(ConstraintKind("passive_sandwich", "placement", 0, _passive_sandwich,
                         "active MOS core sandwiched between mirrored framing passive pair"))
 register(ConstraintKind("aspect_ratio", "placement", 0, _aspect_ratio,
                         "overall floorplan width/height bounded within [min_ratio, max_ratio]"))
+register(ConstraintKind("polarity_bands", "placement", 0, _polarity_bands,
+                        "stratify PMOS and NMOS blocks into upper/lower horizontal bands"))
+register(ConstraintKind("row_aligned_pairs", "placement", 0, _row_aligned_pairs,
+                        "align matched MOS mirror pairs horizontally in the same polarity row"))
+register(ConstraintKind("signal_flow_order", "placement", 2, _signal_flow_order,
+                        "monotonic topological signal-flow progression from inputs to outputs"))
 
 
 __all__ = ["ConstraintKind", "REGISTRY", "BUILTIN_ORDER", "PHASES", "register", "run_phase"]

@@ -93,6 +93,19 @@ class RelationEffects:
     #: Number of metal1 track pitches reserved as a bus corridor between the
     #: active MOS core and framing passive pairs when passive_envelope='sandwich'.
     routing_passive_gap_tracks: float = 2.0
+    #: CMOS polarity stratification ('off', 'pmos_top', 'nmos_top'). Places PMOS
+    #: and NMOS MOS blocks in separate horizontal bands and automatically
+    #: coordinates MOS mirror pairing with horizontal passive envelopes.
+    cmos_row_stack: str = "off"
+    #: Extra horizontal routing tracks reserved between PMOS and NMOS bands.
+    cmos_row_gap_tracks: float = 0.0
+    #: Directed port-to-port topological signal-flow progression
+    #: ('off', 'left_to_right', 'right_to_left', 'bottom_to_top', 'top_to_bottom').
+    signal_flow: str = "off"
+    #: Stage-2 soft progression weight for signal_flow ordering.
+    signal_flow_weight: int = 2
+    #: Minimum BFS stage-rank gap enforcing hard monotonic ordering (0 = soft only).
+    signal_flow_hard_gap: int = 2
 
     @property
     def soft_centre_unpaired(self) -> bool:
@@ -126,6 +139,15 @@ class RelationEffects:
                 and "cap_mim" not in out and "cap_var" not in out):
             out = out + ("cap_var",)
         return out
+
+    def unit_mirror_axis(self, cls: str, placement_axis: str | None) -> str:
+        """Reflection axis for a mirrored unit, coordinating cmos_row_stack
+        with a horizontal framing-passive symmetry axis (MOS mirror pairs sit
+        side-by-side horizontally inside their polarity row, so they reflect
+        about Y while framing passives reflect about X)."""
+        if placement_axis == "horizontal" and self.cmos_row_stack != "off" and cls == "mos":
+            return "y"
+        return "y" if placement_axis == "vertical" else "x"
 
 
 @dataclass(frozen=True)
@@ -220,6 +242,16 @@ RELATIONS: Dict[str, Relation] = {
         effect=lambda d: ("routing_channel", d),
         default="off",
         summary="reserve PDK-scaled metal1 track pitches between device blocks and passive corridors"),
+    "cmos_row_stack": Relation(
+        decisions=("off", "pmos_top", "nmos_top"),
+        effect=lambda d: ("cmos_row_stack", d),
+        default="off",
+        summary="stratify PMOS and NMOS blocks into upper/lower horizontal bands and decouple MOS row-pairing from horizontal passive envelopes"),
+    "signal_flow": Relation(
+        decisions=("off", "left_to_right", "right_to_left", "bottom_to_top", "top_to_bottom"),
+        effect=lambda d: ("signal_flow", d),
+        default="off",
+        summary="order active stages monotonically along signal flow inferred from SPICE port-to-port BFS topology"),
 }
 
 _FIELDS = {"enforce_mirror_pairs": "mirror_pairs", "axis_rule": "mirror_axis",
@@ -233,7 +265,9 @@ _FIELDS = {"enforce_mirror_pairs": "mirror_pairs", "axis_rule": "mirror_axis",
            "passive_envelope": "passive_envelope",
            "aspect_ratio": "aspect_ratio",
            "guard_ring": "guard_ring",
-           "routing_channel": "routing_channel"}
+           "routing_channel": "routing_channel",
+           "cmos_row_stack": "cmos_row_stack",
+           "signal_flow": "signal_flow"}
 
 
 def relation_effects(library: Mapping[str, object]) -> RelationEffects:
@@ -329,6 +363,23 @@ def relation_effects(library: Mapping[str, object]) -> RelationEffects:
         if pg < 0.0:
             raise ValueError(f"routing_channel.passive_gap_tracks must be >= 0.0; got {pg!r}")
         values["routing_passive_gap_tracks"] = pg
+    cr_cfg = stated.get("cmos_row_stack", {})
+    if "row_gap_tracks" in cr_cfg:
+        rg = float(cr_cfg["row_gap_tracks"])
+        if rg < 0.0:
+            raise ValueError(f"cmos_row_stack.row_gap_tracks must be >= 0.0; got {rg!r}")
+        values["cmos_row_gap_tracks"] = rg
+    sf_cfg = stated.get("signal_flow", {})
+    if "weight" in sf_cfg:
+        sw = int(sf_cfg["weight"])
+        if sw < 0:
+            raise ValueError(f"signal_flow.weight must be >= 0; got {sw!r}")
+        values["signal_flow_weight"] = sw
+    if "hard_gap" in sf_cfg:
+        hg = int(sf_cfg["hard_gap"])
+        if hg < 0:
+            raise ValueError(f"signal_flow.hard_gap must be >= 0; got {hg!r}")
+        values["signal_flow_hard_gap"] = hg
 
     return RelationEffects(**values)
 

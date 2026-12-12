@@ -487,10 +487,17 @@ def solve_blocks(blocks, *, grid, well_to_opposite, well_space, axis=None, pairs
         else:
             # Not proven: the stage-1 value itself is run-dependent. Re-solve
             # stage 1 deterministically from scratch instead (reproducible,
-            # possibly worse than the discarded parallel incumbent).
+            # possibly worse than the discarded parallel incumbent). If the
+            # single-thread LP worker times out at UNKNOWN on a constrained
+            # 20+ block packing, retry deterministically with no-LP search
+            # (linearization_level=0, single worker, fixed seed).
             m.ClearHints()
             s1 = single_thread(seconds)
             st1 = s1.Solve(m)
+            if st1 == cp_model.UNKNOWN:
+                s1 = single_thread(seconds)
+                s1.parameters.linearization_level = 0
+                st1 = s1.Solve(m)
             if st1 not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                 raise ValueError(f"Block placement failed: {s1.StatusName(st1)}")
             target = s1.Value(area)
