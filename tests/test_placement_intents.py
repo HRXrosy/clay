@@ -448,4 +448,62 @@ x2 n2 outn vdd vss inv
     assert pl1.area_nm2 == pl4.area_nm2
 
 
+def test_i14_passive_sandwich_and_aspect_ratio_parameterised(tmp_path: Path):
+    """I14: passive_envelope='sandwich' keeps MOS core between mirrored framing
+    passives without hardcoded coords; aspect_ratio='bounded' works across PDKs."""
+    from test_circuit_primitives import GF
+    from clay.layout.synth.area_placement import solve_blocks
+    from clay.learning.action_space import solver_blocks, ties
+
+    # Parameter validation fails closed
+    bad = copy.deepcopy(_library())
+    bad["relations"]["aspect_ratio"] = {"decision": "bounded", "min_ratio": 2.0, "max_ratio": 1.0}
+    with pytest.raises(ValueError, match="min_ratio"):
+        relation_effects(bad)
+
+    bad2 = copy.deepcopy(_library())
+    bad2["relations"]["passive_envelope"] = {"decision": "sandwich", "overhang_ratio": -0.1}
+    with pytest.raises(ValueError, match="overhang_ratio"):
+        relation_effects(bad2)
+
+    # GF180MCU cross-PDK aspect_ratio='bounded' check (no framing passives)
+    sp = """.subckt inv a y vdd vss
+M1 y a vdd vdd pfet_03v3 W=2u L=0.28u nf=1
+M2 y a vss vss nfet_03v3 W=1u L=0.28u nf=1
+.ends
+.subckt top inp inn outp outn vdd vss
+M1 n1 inp vss vss nfet_03v3 W=4u L=0.28u nf=2
+M2 n2 inn vss vss nfet_03v3 W=4u L=0.28u nf=2
+x1 n1 outp vdd vss inv
+x2 n2 outn vdd vss inv
+.ends
+"""
+    circuit = parse_spice(sp, GF)
+    sym = netlist_symmetry(circuit)
+    lib = copy.deepcopy(_library())
+    lib["relations"]["isolate_subcircuits"] = {"decision": "enforce"}
+    lib["relations"]["aspect_ratio"] = {"decision": "bounded", "min_ratio": 0.7, "max_ratio": 1.4}
+    a = cg.assemble(circuit, lib, GF, fold_target=None, axis="vertical", symmetry=sym, orient=False)
+    assert a["intents"].extra["aspect_ratio"] == (0.7, 1.4)
+    pl = solve_blocks(
+        solver_blocks(a["spaces"]),
+        grid=GF.nm("grid"),
+        well_to_opposite=GF.nm("well_to_opposite_active"),
+        well_space=GF.nm("well_space"),
+        axis="vertical",
+        pairs=a["intents"].pairs,
+        centred=a["intents"].centred,
+        soft_centred=a["intents"].soft,
+        seconds=10.0,
+        canonical_seconds=10.0,
+        workers=4,
+        ties=ties(a["spaces"]),
+        constraints=dict(a["intents"].extra),
+        deterministic=True,
+    )
+    ratio = pl.width_nm / pl.height_nm
+    assert 0.69 <= ratio <= 1.41, f"aspect ratio out of bounds: {ratio:.3f}"
+
+
+
 

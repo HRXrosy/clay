@@ -31,8 +31,11 @@ class RelationEffects:
     keep_gates: bool
     #: Which symmetry axes the construction level tries, relative to the gates.
     axis_rule: str
-    #: Blocks without a mirror mate are softly centred on the axis.
-    soft_centre_unpaired: bool
+    #: Symmetry-axis centring mode for fixed/self-symmetric devices:
+    #: 'hard' (all hard-centred), 'soft' (self-symmetric hard, unpaired soft),
+    #: 'soft_all' (all softly centred — allows vertical NMOS/PMOS row stacking),
+    #: or 'off' (only mirror pairs constrained about the axis).
+    centre_fixed_mode: str = "soft"
     #: Electrically tied-off MOS fingers (S == D) are placed on outer chain edges.
     enforce_edge_dummies: bool = True
     #: Contact policy source: 'learned' (from library) or 'full_capacity' (fill
@@ -64,6 +67,23 @@ class RelationEffects:
     subcircuit_colocation_weight: int = 2
     #: Differential pair finger ordering ('grouped', 'interdigitated', 'common_centroid').
     diff_pair_pattern: str = "grouped"
+    #: Peripheral passive envelope floorplan ('off' or 'sandwich' — active MOS
+    #: core sandwiched between mirrored framing passive pairs).
+    passive_envelope: str = "off"
+    #: Fractional transverse overhang allowed for active MOS core relative to
+    #: framing passive span when passive_envelope='sandwich' (>= 0.0).
+    passive_overhang_ratio: float = 0.15
+    #: Overall floorplan aspect-ratio window ('off' or 'bounded').
+    aspect_ratio: str = "off"
+    #: Lower bound on width/height when aspect_ratio='bounded' (> 0).
+    aspect_min_ratio: float = 0.5
+    #: Upper bound on width/height when aspect_ratio='bounded' (>= min_ratio).
+    aspect_max_ratio: float = 2.0
+
+    @property
+    def soft_centre_unpaired(self) -> bool:
+        """Backward-compatible flag: True when unpaired fixed blocks are centred."""
+        return self.centre_fixed_mode != "off"
 
     def axes(self) -> Tuple[str, ...]:
         """Axis candidates (absolute directions) implied by ``axis_rule``."""
@@ -80,6 +100,18 @@ class RelationEffects:
                 "source": f"intent:contact_density=full_capacity(f={self.contact_fill_fraction:g})",
             }
         return learned_policy
+
+    def gated_classes(self, default):
+        """Device classes that must keep uniform gate orientation."""
+        return ("mos",) if self.passive_orientation == "free" else default
+
+    def effective_turn_classes(self, turn_classes):
+        """Device classes rotated 90 degrees in fixed-orientation mode."""
+        out = tuple(turn_classes)
+        if (self.co_cell_stack and self.passive_orientation == "free"
+                and "cap_mim" not in out and "cap_var" not in out):
+            out = out + ("cap_var",)
+        return out
 
 
 @dataclass(frozen=True)
@@ -103,12 +135,12 @@ RELATIONS: Dict[str, Relation] = {
         effect=lambda d: ("axis_rule", d),
         summary="symmetry-axis candidates relative to the gate lines"),
     "centre_fixed_devices": Relation(
-        decisions=("soft",),
-        effect=lambda d: ("soft_centre_unpaired", True),
+        decisions=("hard", "soft", "soft_all", "off"),
+        effect=lambda d: ("centre_fixed_mode", d),
         # Libraries older than this registry may omit it; the flow then did
         # soft-centre, so the default keeps that behaviour.
-        default=True,
-        summary="blocks without a mirror mate are softly centred on the axis"),
+        default="soft",
+        summary="how fixed/self-symmetric devices are centred on the symmetry axis"),
     "uniform_gate_orientation": Relation(
         decisions=("enforce", "off"),
         effect=lambda d: ("keep_gates", d == "enforce"),
@@ -154,16 +186,28 @@ RELATIONS: Dict[str, Relation] = {
         effect=lambda d: ("diff_pair_pattern", d),
         default="grouped",
         summary="finger ordering for symmetric multi-finger differential pairs"),
+    "passive_envelope": Relation(
+        decisions=("off", "sandwich"),
+        effect=lambda d: ("passive_envelope", d),
+        default="off",
+        summary="sandwich active MOS core between mirrored framing passive pairs"),
+    "aspect_ratio": Relation(
+        decisions=("off", "bounded"),
+        effect=lambda d: ("aspect_ratio", d),
+        default="off",
+        summary="bound overall floorplan width/height aspect ratio within [min_ratio, max_ratio]"),
 }
 
 _FIELDS = {"enforce_mirror_pairs": "mirror_pairs", "axis_rule": "mirror_axis",
-           "soft_centre_unpaired": "centre_fixed_devices", "keep_gates": "uniform_gate_orientation",
+           "centre_fixed_mode": "centre_fixed_devices", "keep_gates": "uniform_gate_orientation",
            "enforce_edge_dummies": "edge_dummies", "contact_density": "contact_density",
            "isolate_subcircuits": "isolate_subcircuits", "co_cell_stack": "co_cell_stack",
            "passive_orientation": "passive_orientation",
            "mirror_pair_proximity": "mirror_pair_proximity",
            "net_proximity": "net_proximity",
-           "diff_pair_pattern": "diff_pair_pattern"}
+           "diff_pair_pattern": "diff_pair_pattern",
+           "passive_envelope": "passive_envelope",
+           "aspect_ratio": "aspect_ratio"}
 
 
 def relation_effects(library: Mapping[str, object]) -> RelationEffects:
@@ -218,6 +262,25 @@ def relation_effects(library: Mapping[str, object]) -> RelationEffects:
         if sw < 0:
             raise ValueError(f"net_proximity.subcircuit_weight must be >= 0; got {sw!r}")
         values["subcircuit_colocation_weight"] = sw
+    pe_cfg = stated.get("passive_envelope", {})
+    if "overhang_ratio" in pe_cfg:
+        ov = float(pe_cfg["overhang_ratio"])
+        if ov < 0.0:
+            raise ValueError(f"passive_envelope.overhang_ratio must be >= 0; got {ov!r}")
+        values["passive_overhang_ratio"] = ov
+    ar_cfg = stated.get("aspect_ratio", {})
+    if "min_ratio" in ar_cfg:
+        ar_lo = float(ar_cfg["min_ratio"])
+        if ar_lo <= 0.0:
+            raise ValueError(f"aspect_ratio.min_ratio must be > 0; got {ar_lo!r}")
+        values["aspect_min_ratio"] = ar_lo
+    if "max_ratio" in ar_cfg:
+        ar_hi = float(ar_cfg["max_ratio"])
+        if ar_hi <= 0.0:
+            raise ValueError(f"aspect_ratio.max_ratio must be > 0; got {ar_hi!r}")
+        values["aspect_max_ratio"] = ar_hi
+    if values.get("aspect_min_ratio", 0.5) > values.get("aspect_max_ratio", 2.0):
+        raise ValueError("aspect_ratio.min_ratio must be <= aspect_ratio.max_ratio")
 
     return RelationEffects(**values)
 

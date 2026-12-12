@@ -105,7 +105,8 @@ def assemble(circuit, library, pack, *, fold_target=None, axis=None, symmetry=No
     effects = relation_effects(library)
     policy = effects.effective_contact_policy(library["contact_policies"].get(pack.pdk_id))
     keep_gates = orient and effects.keep_gates
-    gated_classes = ("mos",) if effects.passive_orientation == "free" else GATED
+    gated_classes = effects.gated_classes(GATED)
+    effective_turns = effects.effective_turn_classes(turn_classes)
     sym = symmetry if effects.enforce_mirror_pairs else None
     fingers = fold_devices(circuit, fold_target, pack=pack)
     chains = diffusion_chains(fingers, sym, share=share,
@@ -135,18 +136,10 @@ def assemble(circuit, library, pack, *, fold_target=None, axis=None, symmetry=No
         row = call(maker, {**held, u.kind: u.payload})
         if u.well is not None:
             row["well_domain"] = u.well
-        if not orient:
-            if u.cls in turn_classes:
-                row = turn(row, 1)
-                if u.well is not None:
-                    row["well_domain"] = u.well
-            elif (u.cls == "cap_var" and effects.co_cell_stack
-                  and effects.passive_orientation == "free"
-                  and "cap_mim" not in turn_classes):
-                # Align varactor horizontally to match non-turned horizontal MIM cap
-                row = turn(row, 1)
-                if u.well is not None:
-                    row["well_domain"] = u.well
+        if not orient and u.cls in effective_turns:
+            row = turn(row, 1)
+            if u.well is not None:
+                row["well_domain"] = u.well
         is_centred = sym is not None and axis is not None and u.self_symmetric and u.paired
         spaces[u.name] = block_space(
             u.name, u.cls, row, pack=pack, well=u.well, self_symmetric=u.self_symmetric,
@@ -154,6 +147,7 @@ def assemble(circuit, library, pack, *, fold_target=None, axis=None, symmetry=No
             keep_axis_symmetry=orient and is_centred, orient=orient)
     intents = placement_intents(
         units, sym, axis=axis, soft_centre=effects.soft_centre_unpaired,
+        centre_fixed_mode=effects.centre_fixed_mode,
         co_cell_stack=effects.co_cell_stack,
         mirror_pair_proximity=effects.mirror_pair_proximity,
         proximity_margin_active_spaces=effects.proximity_margin_active_spaces,
@@ -161,6 +155,11 @@ def assemble(circuit, library, pack, *, fold_target=None, axis=None, symmetry=No
         net_proximity_max_fanout=effects.net_proximity_max_fanout,
         net_proximity_weight=effects.net_proximity_weight,
         subcircuit_colocation_weight=effects.subcircuit_colocation_weight,
+        passive_envelope=effects.passive_envelope,
+        passive_overhang_ratio=effects.passive_overhang_ratio,
+        aspect_ratio=effects.aspect_ratio,
+        aspect_min_ratio=effects.aspect_min_ratio,
+        aspect_max_ratio=effects.aspect_max_ratio,
         circuit=circuit, spaces=spaces, pack=pack,
     )
     identity = chosen(spaces, {})

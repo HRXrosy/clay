@@ -196,17 +196,24 @@ def _unit_nets(unit: Unit, circuit) -> frozenset:
 
 
 def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
-                      soft_centre=True, co_cell_stack: bool = False,
+                      soft_centre=True, centre_fixed_mode: Optional[str] = None,
+                      co_cell_stack: bool = False,
                       mirror_pair_proximity: str = "off",
                       proximity_margin_active_spaces: float = 4.0,
                       net_proximity: str = "off",
                       net_proximity_max_fanout: int = 6,
                       net_proximity_weight: int = 1,
                       subcircuit_colocation_weight: int = 2,
+                      passive_envelope: str = "off",
+                      passive_overhang_ratio: float = 0.15,
+                      aspect_ratio: str = "off",
+                      aspect_min_ratio: float = 0.5,
+                      aspect_max_ratio: float = 2.0,
                       circuit=None, spaces=None, pack=None) -> PlacementIntents:
     """Mirror pairs, hard-centred and soft-centred units about ``axis``, plus
     optional co-cell multi-plane stacking (I13), mirror-pair proximity (I7),
-    and netlist-connectivity HPWL + subcircuit co-location (I11).
+    netlist-connectivity HPWL + subcircuit co-location (I11), passive envelope
+    sandwiching & aspect-ratio bounds (I14), and fixed-device centring modes (I4).
 
     Zero hardcoded coordinates, zero hardcoded net/device names, and all
     margins/weights are explicit parameters.
@@ -217,14 +224,21 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
     extra: Dict[str, Any] = {}
     by_name = {u.name: u for u in units}
     ordered = sorted(units, key=lambda u: u.order)
+    mode = centre_fixed_mode if centre_fixed_mode is not None else ("soft" if soft_centre else "off")
     if symmetry is not None and axis is not None:
         for u in ordered:
             if u.mirror_of:
                 pairs.append((u.mirror_of, u.name))
             elif u.self_symmetric and u.paired:
-                centred.append(u.name)
-            elif not u.paired and soft_centre:
-                soft.append(u.name)
+                if mode in ("hard", "soft"):
+                    centred.append(u.name)
+                elif mode == "soft_all":
+                    soft.append(u.name)
+            elif not u.paired:
+                if mode == "hard":
+                    centred.append(u.name)
+                elif mode in ("soft", "soft_all"):
+                    soft.append(u.name)
 
     by_scope: Dict[str, List[Unit]] = {}
     for u in ordered:
@@ -295,6 +309,52 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
                     hpwl_groups.append((dev_members, int(subcircuit_colocation_weight)))
         if hpwl_groups:
             extra["net_hpwl"] = hpwl_groups
+
+    if passive_envelope == "sandwich" and axis is not None and pairs and spaces is not None:
+        mos_names = tuple(u.name for u in ordered if u.cls == "mos")
+        if mos_names:
+            trans = 1 if axis == "vertical" else 0
+            max_mos_span = max(
+                min(v.block.outer[trans + 2] - v.block.outer[trans] for v in spaces[m].variants)
+                for m in mos_names
+            )
+            # Account for any hard-centred MOS blocks that must all sit on one line.
+            centred_mos = [m for m in centred if m in by_name and by_name[m].cls == "mos"]
+            hard_line_span = sum(
+                min(v.block.outer[trans + 2] - v.block.outer[trans] for v in spaces[m].variants)
+                + 2 * spaces[m].variants[0].block.halo
+                for m in centred_mos
+            )
+            if pack is not None and len({by_name[m].well is not None for m in centred_mos}) > 1:
+                hard_line_span += pack.nm("well_to_opposite_active")
+            req_span = max(max_mos_span, hard_line_span)
+            # Pick one representative per co-cell passive pair (prefer device plane,
+            # else largest transverse span) and ensure feasibility against req_span.
+            seen_scopes = set()
+            sandwich_specs = []
+            for a, b in pairs:
+                if by_name[a].cls == "mos" or by_name[b].cls == "mos":
+                    continue
+                sc_pair = (subcircuit_scope(by_name[a].sources[0]),
+                           subcircuit_scope(by_name[b].sources[0]))
+                if sc_pair != ("", "") and sc_pair in seen_scopes:
+                    continue
+                p_span = max(
+                    v.block.outer[trans + 2] - v.block.outer[trans]
+                    for v in spaces[a].variants
+                )
+                if p_span >= max_mos_span:
+                    if sc_pair != ("", ""):
+                        seen_scopes.add(sc_pair)
+                    ov_nm = int(round(float(passive_overhang_ratio) * p_span))
+                    if p_span + 2 * ov_nm < req_span:
+                        ov_nm = (req_span - p_span + 1) // 2
+                    sandwich_specs.append((a, b, mos_names, ov_nm))
+            if sandwich_specs:
+                extra["passive_sandwich"] = sandwich_specs
+
+    if aspect_ratio == "bounded":
+        extra["aspect_ratio"] = (float(aspect_min_ratio), float(aspect_max_ratio))
 
     return PlacementIntents(pairs, centred, soft, extra=extra)
 

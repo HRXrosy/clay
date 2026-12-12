@@ -246,6 +246,51 @@ def _net_hpwl(ctx, net_groups):
         ctx.soft_terms.append(int(weight) * span)
 
 
+def _passive_sandwich(ctx, specs):
+    """``(p1, p2, core_blocks, overhang_nm)``: active MOS core blocks sit
+    between the mirrored framing passive pair ``(p1, p2)`` along the symmetry
+    direction and within ``p1``'s transverse span plus ``overhang_nm``.
+
+    Because ``(p1, p2)`` is a mirror pair about the symmetry axis, placing
+    ``p1`` on the lower side and ``p2`` on the upper side breaks flip symmetry
+    without losing optimality and keeps every inequality purely linear (no
+    reified Booleans).
+    """
+    if ctx.along is None:
+        return
+    m, coord = ctx.m, ctx.coord
+    along = ctx.along
+    trans = 1 - along
+    for p1, p2, core_blocks, overhang_nm in specs:
+        if not core_blocks:
+            continue
+        ov_u = int(overhang_nm) // ctx.grid
+        p1_hi = coord(p1, "outer", along + 2)
+        p2_lo = coord(p2, "outer", along)
+        p1_tlo, p1_thi = coord(p1, "outer", trans), coord(p1, "outer", trans + 2)
+        m.Add(p1_hi <= p2_lo)
+        for n in core_blocks:
+            n_lo, n_hi = coord(n, "outer", along), coord(n, "outer", along + 2)
+            n_tlo, n_thi = coord(n, "outer", trans), coord(n, "outer", trans + 2)
+            m.Add(p1_hi <= n_lo)
+            m.Add(n_hi <= p2_lo)
+            m.Add(n_tlo >= p1_tlo - ov_u)
+            m.Add(n_thi <= p1_thi + ov_u)
+
+
+def _aspect_ratio(ctx, bounds):
+    """``(min_ratio, max_ratio)``: keep overall floorplan ``width / height``
+    within ``[min_ratio, max_ratio]`` using exact integer linear inequalities."""
+    if not bounds or ctx.width is None or ctx.height is None:
+        return
+    lo, hi = bounds
+    scale = 1000
+    lo_i = max(1, int(round(float(lo) * scale)))
+    hi_i = max(lo_i, int(round(float(hi) * scale)))
+    ctx.m.Add(scale * ctx.width >= lo_i * ctx.height)
+    ctx.m.Add(scale * ctx.width <= hi_i * ctx.height)
+
+
 register(ConstraintKind("ties", "variants", 0, _ties,
                         "mirror pair: the two blocks choose the same variant index"))
 register(ConstraintKind("co_cell_aspect", "variants", 0, _co_cell_aspect,
@@ -264,6 +309,10 @@ register(ConstraintKind("pair_proximity", "placement", 2, _pair_proximity,
                         "soft Manhattan proximity between mirrored matched blocks"))
 register(ConstraintKind("net_hpwl", "placement", 2, _net_hpwl,
                         "soft half-perimeter wirelength over electrically connected blocks"))
+register(ConstraintKind("passive_sandwich", "placement", 0, _passive_sandwich,
+                        "active MOS core sandwiched between mirrored framing passive pair"))
+register(ConstraintKind("aspect_ratio", "placement", 0, _aspect_ratio,
+                        "overall floorplan width/height bounded within [min_ratio, max_ratio]"))
 
 
 __all__ = ["ConstraintKind", "REGISTRY", "BUILTIN_ORDER", "PHASES", "register", "run_phase"]

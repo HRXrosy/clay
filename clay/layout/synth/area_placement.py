@@ -393,6 +393,7 @@ def solve_blocks(blocks, *, grid, well_to_opposite, well_space, axis=None, pairs
     height = m.NewIntVar(1, big, "height")
     m.Add(width == xmax)
     m.Add(height == ymax)
+    ctx.width, ctx.height = width, height
 
     axis_var = None
     if axis is not None:
