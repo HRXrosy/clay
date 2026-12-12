@@ -181,26 +181,44 @@ class PlacementIntents:
     extra: Mapping[str, Any] = field(default_factory=dict)
 
 
+def _unit_nets(unit: Unit, circuit) -> frozenset:
+    """Signal/terminal nets touched by ``unit`` (pure netlist connectivity)."""
+    if unit.kind == "Chain" and unit.payload is not None:
+        return frozenset(unit.payload.gate_nets) | frozenset(unit.payload.segment_nets)
+    if circuit is not None:
+        devs = {d.name: d for d in circuit.devices}
+        out = set()
+        for src in unit.sources:
+            if src in devs:
+                out.update(devs[src].nets.values())
+        return frozenset(out)
+    return frozenset()
+
+
 def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
                       soft_centre=True, co_cell_stack: bool = False,
                       mirror_pair_proximity: str = "off",
-                      spaces=None, pack=None) -> PlacementIntents:
+                      proximity_margin_active_spaces: float = 4.0,
+                      net_proximity: str = "off",
+                      net_proximity_max_fanout: int = 6,
+                      net_proximity_weight: int = 1,
+                      subcircuit_colocation_weight: int = 2,
+                      circuit=None, spaces=None, pack=None) -> PlacementIntents:
     """Mirror pairs, hard-centred and soft-centred units about ``axis``, plus
-    optional co-cell multi-plane stacking (I13) and mirror-pair proximity (I7).
+    optional co-cell multi-plane stacking (I13), mirror-pair proximity (I7),
+    and netlist-connectivity HPWL + subcircuit co-location (I11).
 
-    With no enforced symmetry or no axis there is nothing to honour about the
-    axis. Otherwise, in ``order``: a mirror unit pairs with its source; a
-    self-symmetric unit whose devices have mates is centred on the axis; a unit
-    without mates is softly centred (``soft_centre``, the learned
-    ``centre_fixed_devices``).
+    Zero hardcoded coordinates, zero hardcoded net/device names, and all
+    margins/weights are explicit parameters.
     """
     pairs: List[Tuple[str, str]] = []
     centred: List[str] = []
     soft: List[str] = []
     extra: Dict[str, Any] = {}
     by_name = {u.name: u for u in units}
+    ordered = sorted(units, key=lambda u: u.order)
     if symmetry is not None and axis is not None:
-        for u in sorted(units, key=lambda u: u.order):
+        for u in ordered:
             if u.mirror_of:
                 pairs.append((u.mirror_of, u.name))
             elif u.self_symmetric and u.paired:
@@ -208,14 +226,15 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
             elif not u.paired and soft_centre:
                 soft.append(u.name)
 
+    by_scope: Dict[str, List[Unit]] = {}
+    for u in ordered:
+        scopes = {subcircuit_scope(s) for s in u.sources}
+        if len(scopes) == 1:
+            sc = next(iter(scopes))
+            if sc:
+                by_scope.setdefault(sc, []).append(u)
+
     if co_cell_stack and spaces is not None:
-        by_scope: Dict[str, List[Unit]] = {}
-        for u in sorted(units, key=lambda u: u.order):
-            scopes = {subcircuit_scope(s) for s in u.sources}
-            if len(scopes) == 1:
-                sc = next(iter(scopes))
-                if sc:
-                    by_scope.setdefault(sc, []).append(u)
         align_pairs: List[Tuple[str, str]] = []
         for sc in sorted(by_scope):
             members = by_scope[sc]
@@ -241,11 +260,10 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
             extra["pair_proximity"] = mos_pairs
             if mirror_pair_proximity == "tight" and spaces is not None and pack is not None:
                 along = 0 if axis == "vertical" else 1
-                margin = 4 * pack.nm("active_space")
+                margin = int(round(float(proximity_margin_active_spaces) * pack.nm("active_space")))
                 limits = []
                 for a, b in mos_pairs:
                     blk_a = spaces[a].variants[0].block
-                    box = blk_a.outer
                     span = max(
                         (v.block.outer[along + 2] - v.block.outer[along])
                         for v in spaces[a].variants
@@ -254,12 +272,36 @@ def placement_intents(units: Sequence[Unit], symmetry=None, *, axis=None,
                     limits.append((a, b, max_dist))
                 extra["max_separation"] = limits
 
+    if net_proximity == "hpwl":
+        net_to_units: Dict[str, List[str]] = {}
+        for u in ordered:
+            for net in sorted(_unit_nets(u, circuit)):
+                net_to_units.setdefault(net, []).append(u.name)
+        hpwl_groups: List[Tuple[Tuple[str, ...], int]] = []
+        if net_proximity_weight > 0:
+            for net in sorted(net_to_units):
+                members = tuple(dict.fromkeys(net_to_units[net]))
+                if 2 <= len(members) <= net_proximity_max_fanout:
+                    hpwl_groups.append((members, int(net_proximity_weight)))
+        if subcircuit_colocation_weight > 0:
+            for sc in sorted(by_scope):
+                # Co-locate blocks belonging to the same leaf subcircuit instance
+                # (e.g. NMOS + PMOS of an inverter, NOR gate, or buffer).
+                dev_members = tuple(
+                    u.name for u in by_scope[sc]
+                    if spaces is None or spaces[u.name].variants[0].block.plane == "device"
+                )
+                if 2 <= len(dev_members) <= net_proximity_max_fanout:
+                    hpwl_groups.append((dev_members, int(subcircuit_colocation_weight)))
+        if hpwl_groups:
+            extra["net_hpwl"] = hpwl_groups
+
     return PlacementIntents(pairs, centred, soft, extra=extra)
 
 
 def place_blocks(spaces, intents, *, pack, axis=None, seconds, workers=8, hint=None,
                  variant_hint=None, canonical_seconds=None, defer_canonical=False,
-                 pinned_area_nm2=None):
+                 pinned_area_nm2=None, soft_area_slack_pct: float = 0.0):
     """Orientation and position of every block, jointly, by ``solve_blocks``.
 
     ``defer_canonical`` / ``pinned_area_nm2``: two-stage placement for the
@@ -273,7 +315,8 @@ def place_blocks(spaces, intents, *, pack, axis=None, seconds, workers=8, hint=N
                         hint=hint, ties=ties(spaces), variant_hint=variant_hint,
                         canonical_seconds=canonical_seconds,
                         constraints=dict(intents.extra) or None,
-                        defer_canonical=defer_canonical, pinned_area_nm2=pinned_area_nm2)
+                        defer_canonical=defer_canonical, pinned_area_nm2=pinned_area_nm2,
+                        soft_area_slack_pct=soft_area_slack_pct)
 
 
 def verification_feedback(record, *, orientation_search=True):

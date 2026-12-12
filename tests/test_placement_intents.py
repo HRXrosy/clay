@@ -251,3 +251,201 @@ def test_i12_i13_i7_subcircuit_isolation_co_cell_stack_and_pair_proximity(tmp_pa
         assert abs(mcy - vcy) <= 500
         assert (mb.width() >= mb.height()) == (nearest.width() >= nearest.height())
 
+
+def test_i10_diff_pair_pattern_parameterised_grouped_interdigitated_common_centroid() -> None:
+    dp_text = """.subckt dp_pat inp inn on op tail vss
+M1 on inp tail vss nfet_01v8_lvt W=8 L=0.15 nf=4
+M2 op inn tail vss nfet_01v8_lvt W=8 L=0.15 nf=4
+MD1 tail inp tail vss nfet_01v8_lvt W=2 L=0.15 nf=1
+MD2 tail inn tail vss nfet_01v8_lvt W=2 L=0.15 nf=1
+.ends
+"""
+    c = parse_spice(dp_text, SKY)
+    sym = netlist_symmetry(c)
+    assert sym is not None
+    fingers = fold_devices(c, None, pack=SKY)
+
+    def _devs(pat: str) -> list[str]:
+        chs = diffusion_chains(fingers, sym, edge_dummies=True, diff_pair_pattern=pat)
+        assert len(chs) == 1
+        return [f.device for f in chs[0].fingers]
+
+    assert _devs("grouped") == ["MD1", "M1", "M1", "M1", "M1", "M2", "M2", "M2", "M2", "MD2"]
+    assert _devs("interdigitated") == ["MD1", "M1", "M1", "M2", "M2", "M1", "M1", "M2", "M2", "MD2"]
+    cc = _devs("common_centroid")
+    assert cc == ["MD1", "M1", "M1", "M2", "M2", "M2", "M2", "M1", "M1", "MD2"]
+    # Verify exact 0.0 1st-order centroid offset on common_centroid!
+    pos_m1 = [i for i, d in enumerate(cc) if d == "M1"]
+    pos_m2 = [i for i, d in enumerate(cc) if d == "M2"]
+    assert sum(pos_m1) / len(pos_m1) == pytest.approx(sum(pos_m2) / len(pos_m2))
+
+
+def test_i11_net_proximity_hpwl_and_parameterised_knobs_across_pdks(tmp_path: Path) -> None:
+    from test_circuit_primitives import GF
+
+    lib = copy.deepcopy(_library())
+    lib["relations"]["contact_density"] = {"decision": "full_capacity", "fill_fraction": 0.5}
+    lib["relations"]["mirror_pair_proximity"] = {"decision": "tight", "margin_active_spaces": 6.0}
+    lib["relations"]["net_proximity"] = {
+        "decision": "hpwl",
+        "max_net_fanout": 4,
+        "weight": 2,
+        "subcircuit_weight": 3,
+    }
+    lib["relations"]["isolate_subcircuits"] = {"decision": "enforce"}
+    eff = relation_effects(lib)
+    assert eff.contact_fill_fraction == pytest.approx(0.5)
+    assert eff.proximity_margin_active_spaces == pytest.approx(6.0)
+    assert eff.net_proximity == "hpwl"
+    assert eff.net_proximity_max_fanout == 4
+    assert eff.net_proximity_weight == 2
+    assert eff.subcircuit_colocation_weight == 3
+
+    # Invalid parameter values fail closed
+    bad = copy.deepcopy(lib)
+    bad["relations"]["contact_density"] = {"decision": "full_capacity", "fill_fraction": 1.5}
+    with pytest.raises(ValueError, match="fill_fraction"):
+        relation_effects(bad)
+
+    # Verify I11 net_hpwl groups are built purely from netlist topology (no hardcoded rail names)
+    # and run cleanly on a GF180MCU hierarchical circuit (cross-PDK portability check!)
+    gf_hier = """.subckt inv a y vdd vss
+M1 y a vdd vdd pfet_03v3 W=2u L=0.28u nf=1
+M2 y a vss vss nfet_03v3 W=1u L=0.28u nf=1
+.ends
+
+.subckt top inp inn outp outn vdd vss
+M1 n1 inp vss vss nfet_03v3 W=4u L=0.28u nf=2
+M2 n2 inn vss vss nfet_03v3 W=4u L=0.28u nf=2
+x1 n1 outp vdd vss inv
+x2 n2 outn vdd vss inv
+.ends
+"""
+    circuit = parse_spice(gf_hier, GF)
+    sym = netlist_symmetry(circuit)
+    a = cg.assemble(circuit, lib, GF, fold_target=None, axis="vertical", symmetry=sym)
+    assert "net_hpwl" in a["intents"].extra
+    assert len(a["intents"].extra["net_hpwl"]) >= 2
+
+    out_gf = tmp_path / "gf_iter3.gds"
+    res = cg.generate_circuit(
+        circuit, lib, GF, out_gf,
+        quick_seconds=5, final_seconds=10, workers=4,
+        axes=["vertical"], fold_targets=[None],
+        orientation_search=False, max_rounds=1, log=lambda *_: None,
+    )
+    assert res["best"]["verification"]["passed"], res["best"]["verification"]["failed"]
+    assert res["best"]["area_matches_solver"]
+
+
+def test_materialize_close_heals_diagonal_implant_space():
+    """Diagonal corner-to-corner nplus gap (< implant_space) must be bridged on-grid
+    without violating nplus_space, grid, nplus_to_opposite_diff, or implant_overlap."""
+    import klayout.db as db
+    from clay.learning.contact_primitives import materialize
+
+    # Two diagonally offset nplus rectangles: dx=100 nm, dy=275 nm -> dist=292.6 nm < 380 nm.
+    rows = {
+        "n0": {
+            "kind": "nmos",
+            "active": db.Region(db.Box(125, 1075, 1875, 1575)),
+            "regions": {
+                "active": db.Region(db.Box(125, 1075, 1875, 1575)),
+                "nplus": db.Region(db.Box(0, 950, 2000, 1700)),
+            },
+            "terminals": [],
+        },
+        "n1": {
+            "kind": "nmos",
+            "active": db.Region(db.Box(2225, 130, 2975, 550)),
+            "regions": {
+                "active": db.Region(db.Box(2225, 130, 2975, 550)),
+                "nplus": db.Region(db.Box(2100, 5, 4200, 675)),
+            },
+            "terminals": [],
+        },
+        # Nearby PMOS clear of the diagonal bridge
+        "p0": {
+            "kind": "pmos",
+            "active": db.Region(db.Box(400, 2500, 1600, 3100)),
+            "regions": {
+                "active": db.Region(db.Box(400, 2500, 1600, 3100)),
+                "pplus": db.Region(db.Box(275, 2375, 1725, 3225)),
+                "nwell": db.Region(db.Box(220, 2320, 1780, 3280)),
+            },
+            "terminals": [],
+        },
+    }
+    lay = materialize(rows, {"n0": (0, 0), "n1": (0, 0), "p0": (0, 0)}, pack=SKY, merge="close")
+    top = lay.top_cell()
+    nplus = db.Region(top.begin_shapes_rec(lay.find_layer(*SKY.layer("nplus")))).merged()
+    pplus = db.Region(top.begin_shapes_rec(lay.find_layer(*SKY.layer("pplus")))).merged()
+    pdiff = db.Region(db.Box(400, 2500, 1600, 3100))
+    grid = SKY.nm("grid")
+
+    assert nplus.space_check(SKY.nm("implant_space")).is_empty()
+    assert nplus.separation_check(pdiff, SKY.nm("implant_to_opposite_active")).is_empty()
+    assert (nplus & pplus).is_empty()
+    assert all(
+        v.x % grid == 0 and v.y % grid == 0
+        for poly in nplus.each()
+        for v in poly.each_point_hull()
+    )
+
+
+def test_stage2_net_hpwl_deterministic_across_workers():
+    """Lexicographic stage-2 net_hpwl solve must converge cleanly and produce identical
+    placements independent of stage-1 worker count."""
+    from test_circuit_primitives import GF
+    from clay.layout.synth.area_placement import solve_blocks
+    from clay.learning.action_space import solver_blocks, ties
+
+    sp = """.subckt inv a y vdd vss
+M1 y a vdd vdd pfet_03v3 W=2u L=0.28u nf=1
+M2 y a vss vss nfet_03v3 W=1u L=0.28u nf=1
+.ends
+
+.subckt top inp inn outp outn vdd vss
+M1 n1 inp vss vss nfet_03v3 W=4u L=0.28u nf=2
+M2 n2 inn vss vss nfet_03v3 W=4u L=0.28u nf=2
+x1 n1 outp vdd vss inv
+x2 n2 outn vdd vss inv
+.ends
+"""
+    circuit = parse_spice(sp, GF)
+    sym = netlist_symmetry(circuit)
+    lib = copy.deepcopy(_library())
+    lib["relations"]["isolate_subcircuits"] = {"decision": "enforce"}
+    lib["relations"]["net_proximity"] = {
+        "decision": "hpwl",
+        "max_net_fanout": 6,
+        "weight": 2,
+        "subcircuit_weight": 4,
+    }
+    a = cg.assemble(circuit, lib, GF, fold_target=None, axis="vertical", symmetry=sym, orient=False)
+    kwargs = dict(
+        grid=GF.nm("grid"),
+        well_to_opposite=GF.nm("well_to_opposite_active"),
+        well_space=GF.nm("well_space"),
+        axis="vertical",
+        pairs=a["intents"].pairs,
+        centred=a["intents"].centred,
+        soft_centred=a["intents"].soft,
+        seconds=10.0,
+        canonical_seconds=10.0,
+        ties=ties(a["spaces"]),
+        constraints=dict(a["intents"].extra) or None,
+        deterministic=True,
+        soft_area_slack_pct=5.0,
+    )
+    pl1 = solve_blocks(solver_blocks(a["spaces"]), workers=1, **kwargs)
+    pl4 = solve_blocks(solver_blocks(a["spaces"]), workers=4, **kwargs)
+    assert "tiebreak_failed" not in pl1.determinism
+    assert "tiebreak_failed" not in pl4.determinism
+    assert pl1.secondary_status in ("OPTIMAL", "FEASIBLE")
+    assert pl4.secondary_status in ("OPTIMAL", "FEASIBLE")
+    assert pl1.origins_nm == pl4.origins_nm
+    assert pl1.area_nm2 == pl4.area_nm2
+
+
+

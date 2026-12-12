@@ -110,7 +110,8 @@ def assemble(circuit, library, pack, *, fold_target=None, axis=None, symmetry=No
     fingers = fold_devices(circuit, fold_target, pack=pack)
     chains = diffusion_chains(fingers, sym, share=share,
                               edge_dummies=effects.enforce_edge_dummies,
-                              isolate_subcircuits=effects.isolate_subcircuits)
+                              isolate_subcircuits=effects.isolate_subcircuits,
+                              diff_pair_pattern=effects.diff_pair_pattern)
     index = _index()
     units = placement_units(chains, circuit, sym, chain_classes=_chain_classes(index),
                             isolate_subcircuits=effects.isolate_subcircuits)
@@ -155,7 +156,12 @@ def assemble(circuit, library, pack, *, fold_target=None, axis=None, symmetry=No
         units, sym, axis=axis, soft_centre=effects.soft_centre_unpaired,
         co_cell_stack=effects.co_cell_stack,
         mirror_pair_proximity=effects.mirror_pair_proximity,
-        spaces=spaces, pack=pack,
+        proximity_margin_active_spaces=effects.proximity_margin_active_spaces,
+        net_proximity=effects.net_proximity,
+        net_proximity_max_fanout=effects.net_proximity_max_fanout,
+        net_proximity_weight=effects.net_proximity_weight,
+        subcircuit_colocation_weight=effects.subcircuit_colocation_weight,
+        circuit=circuit, spaces=spaces, pack=pack,
     )
     identity = chosen(spaces, {})
     return {"fingers": fingers, "chains": chains, "units": units, "spaces": spaces,

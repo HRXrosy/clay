@@ -179,15 +179,15 @@ def _co_cell_align(ctx, pairs):
     the same subcircuit instance to within half a manufacturing grid step
     (``<= 1`` in doubled grid coordinates, handling odd/even width parity)."""
     m, xs, ys, off = ctx.m, ctx.xs, ctx.ys, ctx.off
-    for i, (a, b) in enumerate(pairs):
+    for a, b in pairs:
         cx_a = 2 * xs[a] + off(a, "outer", 0) + off(a, "outer", 2)
         cx_b = 2 * xs[b] + off(b, "outer", 0) + off(b, "outer", 2)
         cy_a = 2 * ys[a] + off(a, "outer", 1) + off(a, "outer", 3)
         cy_b = 2 * ys[b] + off(b, "outer", 1) + off(b, "outer", 3)
-        dx = m.NewIntVar(0, 1, f"ccx_{i}")
-        dy = m.NewIntVar(0, 1, f"ccy_{i}")
-        m.AddAbsEquality(dx, cx_a - cx_b)
-        m.AddAbsEquality(dy, cy_a - cy_b)
+        m.Add(cx_a - cx_b <= 1)
+        m.Add(cx_b - cx_a <= 1)
+        m.Add(cy_a - cy_b <= 1)
+        m.Add(cy_b - cy_a <= 1)
 
 
 def _pair_proximity(ctx, pairs):
@@ -201,10 +201,49 @@ def _pair_proximity(ctx, pairs):
         cy_b = 2 * ys[b] + off(b, "outer", 1) + off(b, "outer", 3)
         dx = m.NewIntVar(0, 4 * ctx.big, f"ppx_{i}")
         dy = m.NewIntVar(0, 4 * ctx.big, f"ppy_{i}")
-        m.AddAbsEquality(dx, cx_a - cx_b)
-        m.AddAbsEquality(dy, cy_a - cy_b)
+        m.Add(dx >= cx_a - cx_b)
+        m.Add(dx >= cx_b - cx_a)
+        m.Add(dy >= cy_a - cy_b)
+        m.Add(dy >= cy_b - cy_a)
         ctx.soft_terms.append(dx)
         ctx.soft_terms.append(dy)
+
+
+def _net_hpwl(ctx, net_groups):
+    """``(blocks, weight)``: soft half-perimeter wirelength (HPWL) over block
+    outer-box centres (doubled grid units), minimised in stage 2.
+
+    Completely coordinate-free and translation-invariant: operates purely on
+    relative centre differences between electrically connected blocks using
+    pure linear inequalities (no reified Min/Max/Abs variables).
+    """
+    m, xs, ys, off = ctx.m, ctx.xs, ctx.ys, ctx.off
+    for i, (blocks_seq, weight) in enumerate(net_groups):
+        if len(blocks_seq) < 2 or int(weight) <= 0:
+            continue
+        cxs = [2 * xs[n] + off(n, "outer", 0) + off(n, "outer", 2) for n in blocks_seq]
+        cys = [2 * ys[n] + off(n, "outer", 1) + off(n, "outer", 3) for n in blocks_seq]
+        if len(blocks_seq) == 2:
+            dx = m.NewIntVar(0, 4 * ctx.big, f"hpx_{i}")
+            dy = m.NewIntVar(0, 4 * ctx.big, f"hpy_{i}")
+            m.Add(dx >= cxs[0] - cxs[1])
+            m.Add(dx >= cxs[1] - cxs[0])
+            m.Add(dy >= cys[0] - cys[1])
+            m.Add(dy >= cys[1] - cys[0])
+            span = dx + dy
+        else:
+            xlo = m.NewIntVar(0, 4 * ctx.big, f"hpxlo_{i}")
+            xhi = m.NewIntVar(0, 4 * ctx.big, f"hpxhi_{i}")
+            ylo = m.NewIntVar(0, 4 * ctx.big, f"hpylo_{i}")
+            yhi = m.NewIntVar(0, 4 * ctx.big, f"hpyhi_{i}")
+            for cx in cxs:
+                m.Add(xlo <= cx)
+                m.Add(cx <= xhi)
+            for cy in cys:
+                m.Add(ylo <= cy)
+                m.Add(cy <= yhi)
+            span = (xhi - xlo) + (yhi - ylo)
+        ctx.soft_terms.append(int(weight) * span)
 
 
 register(ConstraintKind("ties", "variants", 0, _ties,
@@ -223,6 +262,8 @@ register(ConstraintKind("co_cell_align", "placement", 0, _co_cell_align,
                         "co-cell multi-plane blocks centre-aligned to manufacturing grid"))
 register(ConstraintKind("pair_proximity", "placement", 2, _pair_proximity,
                         "soft Manhattan proximity between mirrored matched blocks"))
+register(ConstraintKind("net_hpwl", "placement", 2, _net_hpwl,
+                        "soft half-perimeter wirelength over electrically connected blocks"))
 
 
 __all__ = ["ConstraintKind", "REGISTRY", "BUILTIN_ORDER", "PHASES", "register", "run_phase"]

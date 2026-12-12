@@ -275,8 +275,8 @@ primitives:
     freedom_effect: translation
     pdk_binding: []
     # Read only in merge='close' mode, and only where the pack states them.
-    optional_binding: [implant_space, implant_to_opposite_active, vt_marker_space,
-                       npc_space, rpm_space]
+    optional_binding: [grid, implant_space, implant_to_opposite_active, vt_marker_space,
+                       npc_space, npc_width, rpm_space]
     implementation: clay.learning.contact_primitives:materialize
     signature:
       inputs: {rows: Rows, origins: Placement}
@@ -398,7 +398,7 @@ primitives:
     signature:
       inputs: {fingers: Fingers}
       optional_inputs: {symmetry: Symmetry}
-      params: [max_fingers, share, edge_dummies, isolate_subcircuits]
+      params: [max_fingers, share, edge_dummies, isolate_subcircuits, diff_pair_pattern]
       output: Chains
     applies_to: [mos, cap_var]
     determinism: pure
@@ -507,7 +507,8 @@ primitives:
       inputs: {blocks: Blocks}
       params: [grid, well_to_opposite, well_space, axis, pairs, centred, soft_centred,
                seconds, workers, seed, hint, ties, variant_hint, deterministic,
-               canonical_seconds, constraints, defer_canonical, pinned_area_nm2]
+               canonical_seconds, constraints, defer_canonical, pinned_area_nm2,
+               soft_area_slack_pct]
       output: Placement
     # Pure under the conditions of the proof (design doc §15.2: C1-C4).
     # Called only inside place_blocks since S3.
@@ -600,7 +601,7 @@ primitives:
     signature:
       inputs: {units: Units}
       optional_inputs: {symmetry: Symmetry}
-      params: [axis, soft_centre, co_cell_stack, mirror_pair_proximity, spaces, pack]
+      params: [axis, soft_centre, co_cell_stack, mirror_pair_proximity, proximity_margin_active_spaces, net_proximity, net_proximity_max_fanout, net_proximity_weight, subcircuit_colocation_weight, circuit, spaces, pack]
       output: PlacementIntents
     determinism: pure
     summary: >-
@@ -618,7 +619,7 @@ primitives:
     signature:
       inputs: {spaces: BlockSpaces, intents: PlacementIntents, pack: Pack}
       params: [axis, seconds, workers, hint, variant_hint, canonical_seconds,
-               defer_canonical, pinned_area_nm2]
+               defer_canonical, pinned_area_nm2, soft_area_slack_pct]
       output: Placement
     determinism: pure
     cost: solver

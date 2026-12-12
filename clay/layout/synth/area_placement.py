@@ -182,7 +182,7 @@ def solve_blocks(blocks, *, grid, well_to_opposite, well_space, axis=None, pairs
                  centred=(), soft_centred=(), seconds=30.0, workers=8, seed=0,
                  hint=None, ties=(), variant_hint=None, deterministic=True,
                  canonical_seconds=None, constraints=None, defer_canonical=False,
-                 pinned_area_nm2=None):
+                 pinned_area_nm2=None, soft_area_slack_pct: float = 0.0):
     """Exact-area CP-SAT placement of rigid blocks (circuit-general).
 
     ``blocks`` maps a name to a dict of block-local boxes (``core``, ``outer``,
@@ -252,7 +252,8 @@ def solve_blocks(blocks, *, grid, well_to_opposite, well_space, axis=None, pairs
                      axis=axis, pairs=pairs, centred=centred, soft_centred=soft_centred,
                      seconds=seconds, workers=workers, seed=seed, hint=hint, ties=ties,
                      variant_hint=variant_hint, deterministic=deterministic,
-                     canonical_seconds=canonical_seconds, constraints=constraints)
+                     canonical_seconds=canonical_seconds, constraints=constraints,
+                     soft_area_slack_pct=soft_area_slack_pct)
     start = time.perf_counter()
     names = list(blocks)
     if not names:
@@ -501,34 +502,124 @@ def solve_blocks(blocks, *, grid, well_to_opposite, well_space, axis=None, pairs
             well_v = {d: tuple(s1.Value(v) for v in w) for d, w in wells.items()}
             determinism = "single_thread"
         m.ClearHints()
-        m.Add(area == target)
+        area_limit = int(target * (1.0 + float(soft_area_slack_pct) / 100.0)) if soft_area_slack_pct > 0.0 else target
+        budget2 = canonical_seconds if canonical_seconds is not None else seconds
+        # When stage 1 proved OPTIMAL via multi-threaded search, we must not
+        # warm-start stage 2 from stage 1's run-dependent placement. However,
+        # cold-starting stage 2 on Minimize(soft_sum) with nonlinear
+        # area <= area_limit can stall on 20+ block circuits. Find a 100%
+        # deterministic feasible packing seed first (single-threaded, fixed
+        # seed, cleared hints, Minimize(area) stopping as soon as area <=
+        # area_limit) so stage 2 starts feasible and remains completely
+        # independent of stage 1's worker count or schedule.
+        seed_sol, seed_chosen = None, None
+        if determinism == "canonical":
+            class _AreaTargetStop(cp_model.CpSolverSolutionCallback):
+                def __init__(self, area_var, limit):
+                    super().__init__()
+                    self._area_var = area_var
+                    self._limit = limit
+                    self.hit = False
+
+                def on_solution_callback(self):
+                    if self.Value(self._area_var) <= self._limit:
+                        self.hit = True
+                        self.StopSearch()
+
+            s_seed = single_thread(max(5.0, float(budget2) * 0.5))
+            cb = _AreaTargetStop(area, area_limit)
+            st_seed = s_seed.Solve(m, cb)
+            if st_seed in (cp_model.OPTIMAL, cp_model.FEASIBLE) and s_seed.Value(area) <= area_limit:
+                seed_sol = {n: (s_seed.Value(xs[n]), s_seed.Value(ys[n])) for n in names}
+                seed_chosen = {n: next(k for k, b in enumerate(s) if s_seed.Value(b)) for n, s in sel.items()}
+        elif determinism == "single_thread" and sol is not None:
+            seed_sol, seed_chosen = sol, chosen
+
+        if soft_area_slack_pct > 0.0:
+            m.Add(area <= area_limit)
+        else:
+            m.Add(area == target)
+        # Tight, exact bounds on width/height implied by area <= area_limit and
+        # the largest single block extent. Cuts no feasible solution and
+        # narrows CP-SAT's domain propagation for the nonlinear area product.
+        min_w = max(min(e["outer"][2] - e["outer"][0] for e in variants[n]) for n in names)
+        min_h = max(min(e["outer"][3] - e["outer"][1] for e in variants[n]) for n in names)
+        m.Add(width <= area_limit // max(1, min_h))
+        m.Add(height <= area_limit // max(1, min_w))
+        if seed_sol is not None:
+            for n in names:
+                m.AddHint(xs[n], seed_sol[n][0])
+                m.AddHint(ys[n], seed_sol[n][1])
+            for n, s in sel.items():
+                for k, b in enumerate(s):
+                    m.AddHint(b, 1 if k == seed_chosen[n] else 0)
         # Canonical tie-break (priority level 4): smallest coordinates, then
-        # lowest variant indices, in a fixed linear form. Shifted to be
-        # non-negative so the soft level can dominate it with one multiplier.
+        # lowest variant indices, in a fixed linear form.
         tie = sum(xs[n] + horizon for n in names) + sum(ys[n] + horizon for n in names) \
             + sum(k * b for s in sel.values() for k, b in enumerate(s))
-        tie_span = 4 * horizon * len(names) + sum(len(s) * len(s) for s in sel.values()) + 1
-        m.Minimize((sum(soft_terms) * tie_span if soft_terms else 0) + tie)
-        s2 = single_thread(canonical_seconds if canonical_seconds is not None else seconds)
-        st2 = s2.Solve(m)
-        secondary = s2.StatusName(st2)
-        if st2 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            sol = {n: (s2.Value(xs[n]), s2.Value(ys[n])) for n in names}
-            chosen = {n: next(k for k, b in enumerate(s) if s2.Value(b)) for n, s in sel.items()}
-            best = s2.Value(area)
-            w_u, h_u = s2.Value(width), s2.Value(height)
-            axis_v = s2.Value(axis_var) if axis_var is not None else None
-            well_v = {d: tuple(s2.Value(v) for v in w) for d, w in wells.items()}
-            if soft_terms:
-                soft_cost = sum(s2.Value(t) for t in soft_terms) * grid
+        if soft_terms:
+            # Lexicographic stage 2: minimise the soft objective cleanly first
+            # (avoiding 10^6x tie_span coefficients that degrade LP relaxation),
+            # then canonical-tiebreak when the soft optimum is proven. Both
+            # sub-solves are single-threaded with fixed seed and deterministic
+            # time, so the output depends strictly on the model alone.
+            soft_sum = sum(soft_terms)
+            m.Minimize(soft_sum)
+            s2 = single_thread(budget2)
+            st2 = s2.Solve(m)
+            secondary = s2.StatusName(st2)
+            if st2 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                sol = {n: (s2.Value(xs[n]), s2.Value(ys[n])) for n in names}
+                chosen = {n: next(k for k, b in enumerate(s) if s2.Value(b)) for n, s in sel.items()}
+                best = s2.Value(area)
+                w_u, h_u = s2.Value(width), s2.Value(height)
+                axis_v = s2.Value(axis_var) if axis_var is not None else None
+                well_v = {d: tuple(s2.Value(v) for v in w) for d, w in wells.items()}
+                best_soft = sum(s2.Value(t) for t in soft_terms)
+                soft_cost = best_soft * grid
+                if st2 == cp_model.OPTIMAL:
+                    m.Add(soft_sum == best_soft)
+                    m.ClearHints()
+                    for n in names:
+                        m.AddHint(xs[n], sol[n][0])
+                        m.AddHint(ys[n], sol[n][1])
+                    for n, s in sel.items():
+                        for k, b in enumerate(s):
+                            m.AddHint(b, 1 if k == chosen[n] else 0)
+                    m.Minimize(tie)
+                    s2b = single_thread(max(1.0, float(budget2) / 4.0))
+                    st2b = s2b.Solve(m)
+                    if st2b in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                        sol = {n: (s2b.Value(xs[n]), s2b.Value(ys[n])) for n in names}
+                        chosen = {n: next(k for k, b in enumerate(s) if s2b.Value(b)) for n, s in sel.items()}
+                        best = s2b.Value(area)
+                        w_u, h_u = s2b.Value(width), s2b.Value(height)
+                        axis_v = s2b.Value(axis_var) if axis_var is not None else None
+                        well_v = {d: tuple(s2b.Value(v) for v in w) for d, w in wells.items()}
+            else:
+                if pinned_area_nm2 is not None:
+                    return solve_blocks(blocks, **full_args)
+                determinism += "+tiebreak_failed"
         else:
-            if pinned_area_nm2 is not None:
-                # No stage-1 placement to fall back on here: do what a full
-                # call does (stage 1, then this same canonical stage).
-                return solve_blocks(blocks, **full_args)
-            # No placement at the pinned area within the deterministic budget:
-            # keep the stage-1 placement and say that reproducibility was lost.
-            determinism += "+tiebreak_failed"
+            m.Minimize(tie)
+            s2 = single_thread(budget2)
+            st2 = s2.Solve(m)
+            secondary = s2.StatusName(st2)
+            if st2 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                sol = {n: (s2.Value(xs[n]), s2.Value(ys[n])) for n in names}
+                chosen = {n: next(k for k, b in enumerate(s) if s2.Value(b)) for n, s in sel.items()}
+                best = s2.Value(area)
+                w_u, h_u = s2.Value(width), s2.Value(height)
+                axis_v = s2.Value(axis_var) if axis_var is not None else None
+                well_v = {d: tuple(s2.Value(v) for v in w) for d, w in wells.items()}
+            else:
+                if pinned_area_nm2 is not None:
+                    # No stage-1 placement to fall back on here: do what a full
+                    # call does (stage 1, then this same canonical stage).
+                    return solve_blocks(blocks, **full_args)
+                # No placement at the pinned area within the deterministic budget:
+                # keep the stage-1 placement and say that reproducibility was lost.
+                determinism += "+tiebreak_failed"
     elif soft_terms:
         m.Add(area <= best)
         m.Minimize(sum(soft_terms))

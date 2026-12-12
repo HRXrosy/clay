@@ -358,7 +358,73 @@ def _partition_symmetric(comp: Sequence[Finger], sym, by_key):
     return half, fixed
 
 
-def _symmetric_edge_dummy_chains(comp, sym, by_key):
+def _apply_diff_pair_pattern(
+    sym_trail: List[Tuple[Finger, str, str]],
+    sym,
+    pattern: str,
+) -> List[Tuple[Finger, str, str]]:
+    """Optionally reorder a pure 2-device symmetric multi-finger active trail
+    (``A^k B^k`` with shared common-source net ``s`` and even ``k >= 4``) into
+    ``interdigitated`` (``A2 B2 A2 B2 ...``, sigma-palindromic) or
+    ``common_centroid`` (``A2 B2 ... B2 A2``, zero 1st-order centroid offset),
+    preserving 100% legal diffusion sharing on every segment.
+    """
+    if pattern == "grouped" or len(sym_trail) < 8 or len(sym_trail) % 4 != 0:
+        return sym_trail
+    half_n = len(sym_trail) // 2
+    left_half = sym_trail[:half_n]
+    right_half = sym_trail[half_n:]
+    left_devs = {f.device for f, _, _ in left_half}
+    right_devs = {f.device for f, _, _ in right_half}
+    if len(left_devs) != 1 or len(right_devs) != 1:
+        return sym_trail
+    dev_a = next(iter(left_devs))
+    dev_b = next(iter(right_devs))
+    if dev_a == dev_b or sym.mate(dev_a) != dev_b:
+        return sym_trail
+    # Every 2-finger dipole must start and end on the same shared common net.
+    shared_net = sym_trail[0][1]
+    if sym_trail[-1][2] != shared_net or left_half[-1][2] != shared_net:
+        return sym_trail
+    a_dipoles = [left_half[i:i + 2] for i in range(0, half_n, 2)]
+    b_dipoles = [right_half[i:i + 2] for i in range(0, half_n, 2)]
+    if any(d[0][1] != shared_net or d[-1][2] != shared_net for d in a_dipoles + b_dipoles):
+        return sym_trail
+    if pattern == "interdigitated":
+        # A2 B2 A2 B2 ... (sigma-palindromic mirror symmetry + halved centroid offset)
+        out: List[Tuple[Finger, str, str]] = []
+        for da, db in zip(a_dipoles, b_dipoles):
+            out.extend(da)
+            out.extend(db)
+        return out
+    if pattern == "common_centroid":
+        # A2 B2 ... | ... B2 A2 (exact 0 centroid offset across the array)
+        k = len(a_dipoles)
+        left_seq: List[Tuple[Finger, str, str]] = []
+        right_seq: List[Tuple[Finger, str, str]] = []
+        for idx in range(k):
+            if idx % 2 == 0:
+                left_seq.extend(a_dipoles[idx // 2])
+                right_seq = list(a_dipoles[k - 1 - idx // 2]) + right_seq
+            else:
+                left_seq.extend(b_dipoles[idx // 2])
+                right_seq = list(b_dipoles[k - 1 - idx // 2]) + right_seq
+        # Ensure we use each dipole exactly once without duplication
+        if len(a_dipoles) % 2 == 0:
+            half_k = k // 2
+            left_seq = []
+            for j in range(half_k):
+                left_seq.extend(a_dipoles[j])
+                left_seq.extend(b_dipoles[j])
+            right_seq = []
+            for j in range(half_k - 1, -1, -1):
+                right_seq.extend(b_dipoles[k - 1 - j])
+                right_seq.extend(a_dipoles[k - 1 - j])
+            return left_seq + right_seq
+    return sym_trail
+
+
+def _symmetric_edge_dummy_chains(comp, sym, by_key, *, diff_pair_pattern: str = "grouped"):
     """Build edge-dummy-shielded symmetric trail(s) for a sigma-invariant component.
 
     Returns either ``("self_symmetric", trail)``, ``("mirror_pair", half_trail)``,
@@ -434,6 +500,7 @@ def _symmetric_edge_dummy_chains(comp, sym, by_key):
         middle = ct[0]
 
     sym_trail = t + middle + _mirror_trail(t, sym, by_key)
+    sym_trail = _apply_diff_pair_pattern(sym_trail, sym, diff_pair_pattern)
     left_net = sym_trail[0][1]
     right_net = sym_trail[-1][2]
     left_gate = sym_trail[0][0].gate
@@ -504,7 +571,8 @@ def _symmetric_trail(comp, sym, by_key):
 def diffusion_chains(fingers: Sequence[Finger], symmetry=None, *,
                      max_fingers: Optional[int] = None, share: bool = True,
                      edge_dummies: bool = True,
-                     isolate_subcircuits: bool = False) -> Tuple[Chain, ...]:
+                     isolate_subcircuits: bool = False,
+                     diff_pair_pattern: str = "grouped") -> Tuple[Chain, ...]:
     """Chains covering every finger exactly once (see module docstring).
 
     ``share=False`` gives every device its own chain (fingers of one device
@@ -578,7 +646,9 @@ def diffusion_chains(fingers: Sequence[Finger], symmetry=None, *,
                 done |= keys | mate_keys
                 continue
             if edge_dummies:
-                ed = _symmetric_edge_dummy_chains(comp, symmetry, by_key)
+                ed = _symmetric_edge_dummy_chains(
+                    comp, symmetry, by_key, diff_pair_pattern=diff_pair_pattern
+                )
                 if ed is not None:
                     kind, trail = ed
                     if kind == "self_symmetric" and (not max_fingers or len(trail) <= max_fingers):
@@ -594,6 +664,7 @@ def diffusion_chains(fingers: Sequence[Finger], symmetry=None, *,
                         continue
             sym_trail = _symmetric_trail(comp, symmetry, by_key)
             if sym_trail is not None and (not max_fingers or len(sym_trail) <= max_fingers):
+                sym_trail = _apply_diff_pair_pattern(sym_trail, symmetry, diff_pair_pattern)
                 chains.append(_as_chain(new_name(), sym_trail, self_symmetric=True))
                 done |= keys
                 continue

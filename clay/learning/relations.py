@@ -36,8 +36,10 @@ class RelationEffects:
     #: Electrically tied-off MOS fingers (S == D) are placed on outer chain edges.
     enforce_edge_dummies: bool = True
     #: Contact policy source: 'learned' (from library) or 'full_capacity' (fill
-    #: every diffusion segment to its PDK-legal contact capacity).
+    #: every diffusion segment to a parameterised fraction of PDK capacity).
     contact_density: str = "learned"
+    #: Fill fraction for contact_density='full_capacity' (0 < f <= 1.0).
+    contact_fill_fraction: float = 1.0
     #: Keep diffusion chains and varactor well islands inside their SPICE
     #: subcircuit instance boundaries.
     isolate_subcircuits: bool = False
@@ -49,6 +51,19 @@ class RelationEffects:
     passive_orientation: str = "locked_with_gates"
     #: Mirrored MOS pair proximity constraint ('off', 'soft', or 'tight').
     mirror_pair_proximity: str = "off"
+    #: Margin multiplier in active_space units for mirror_pair_proximity='tight'.
+    proximity_margin_active_spaces: float = 4.0
+    #: Netlist connectivity wirelength (HPWL) proximity ('off' or 'hpwl').
+    net_proximity: str = "off"
+    #: Nets with fanout > max_net_fanout are treated as global buses and excluded
+    #: from local signal HPWL (no hardcoded supply/ground net names).
+    net_proximity_max_fanout: int = 6
+    #: Relative integer weight for local signal net HPWL terms.
+    net_proximity_weight: int = 1
+    #: Relative integer weight pulling blocks of the same leaf subcircuit together.
+    subcircuit_colocation_weight: int = 2
+    #: Differential pair finger ordering ('grouped', 'interdigitated', 'common_centroid').
+    diff_pair_pattern: str = "grouped"
 
     def axes(self) -> Tuple[str, ...]:
         """Axis candidates (absolute directions) implied by ``axis_rule``."""
@@ -60,9 +75,9 @@ class RelationEffects:
         """Return the contact policy actually applied to diffusion segments."""
         if self.contact_density == "full_capacity":
             return {
-                "rows": {"kind": "fraction", "f": 1.0},
+                "rows": {"kind": "fraction", "f": float(self.contact_fill_fraction)},
                 "first_contact_free_margin_fraction": 0.5,
-                "source": "intent:contact_density=full_capacity",
+                "source": f"intent:contact_density=full_capacity(f={self.contact_fill_fraction:g})",
             }
         return learned_policy
 
@@ -129,6 +144,16 @@ RELATIONS: Dict[str, Relation] = {
         effect=lambda d: ("mirror_pair_proximity", d),
         default="off",
         summary="keep mirrored MOS pair blocks close across the symmetry axis"),
+    "net_proximity": Relation(
+        decisions=("off", "hpwl"),
+        effect=lambda d: ("net_proximity", d),
+        default="off",
+        summary="minimise local signal-net HPWL and co-locate same-subcircuit blocks"),
+    "diff_pair_pattern": Relation(
+        decisions=("grouped", "interdigitated", "common_centroid"),
+        effect=lambda d: ("diff_pair_pattern", d),
+        default="grouped",
+        summary="finger ordering for symmetric multi-finger differential pairs"),
 }
 
 _FIELDS = {"enforce_mirror_pairs": "mirror_pairs", "axis_rule": "mirror_axis",
@@ -136,7 +161,9 @@ _FIELDS = {"enforce_mirror_pairs": "mirror_pairs", "axis_rule": "mirror_axis",
            "enforce_edge_dummies": "edge_dummies", "contact_density": "contact_density",
            "isolate_subcircuits": "isolate_subcircuits", "co_cell_stack": "co_cell_stack",
            "passive_orientation": "passive_orientation",
-           "mirror_pair_proximity": "mirror_pair_proximity"}
+           "mirror_pair_proximity": "mirror_pair_proximity",
+           "net_proximity": "net_proximity",
+           "diff_pair_pattern": "diff_pair_pattern"}
 
 
 def relation_effects(library: Mapping[str, object]) -> RelationEffects:
@@ -146,7 +173,7 @@ def relation_effects(library: Mapping[str, object]) -> RelationEffects:
     if unknown:
         raise ValueError(f"library relations {unknown} have no entry in the relation "
                          "registry (clay/learning/relations.py); register what they do first")
-    values = {}
+    values: Dict[str, object] = {}
     for field_name, key in _FIELDS.items():
         relation = RELATIONS[key]
         if key not in stated:
@@ -154,12 +181,44 @@ def relation_effects(library: Mapping[str, object]) -> RelationEffects:
                 raise ValueError(f"library does not state required relation {key!r}")
             values[field_name] = relation.default
             continue
-        decision = stated[key]["decision"]
+        entry = stated[key]
+        decision = entry["decision"]
         if decision not in relation.decisions:
             raise ValueError(f"relation {key!r}: decision {decision!r} not in "
                              f"{relation.decisions}")
         name, value = relation.effect(decision)
         values[name] = value
+
+    # Optional parameterised knobs on registered intents (zero hardcoded PDK/circuit coords).
+    cd = stated.get("contact_density", {})
+    if "fill_fraction" in cd:
+        f = float(cd["fill_fraction"])
+        if not (0.0 < f <= 1.0):
+            raise ValueError(f"contact_density.fill_fraction must lie in (0, 1]; got {f!r}")
+        values["contact_fill_fraction"] = f
+    mp = stated.get("mirror_pair_proximity", {})
+    if "margin_active_spaces" in mp:
+        mf = float(mp["margin_active_spaces"])
+        if mf < 0.0:
+            raise ValueError(f"mirror_pair_proximity.margin_active_spaces must be >= 0; got {mf!r}")
+        values["proximity_margin_active_spaces"] = mf
+    np_cfg = stated.get("net_proximity", {})
+    if "max_net_fanout" in np_cfg:
+        fan = int(np_cfg["max_net_fanout"])
+        if fan < 2:
+            raise ValueError(f"net_proximity.max_net_fanout must be >= 2; got {fan!r}")
+        values["net_proximity_max_fanout"] = fan
+    if "weight" in np_cfg:
+        w = int(np_cfg["weight"])
+        if w < 0:
+            raise ValueError(f"net_proximity.weight must be >= 0; got {w!r}")
+        values["net_proximity_weight"] = w
+    if "subcircuit_weight" in np_cfg:
+        sw = int(np_cfg["subcircuit_weight"])
+        if sw < 0:
+            raise ValueError(f"net_proximity.subcircuit_weight must be >= 0; got {sw!r}")
+        values["subcircuit_colocation_weight"] = sw
+
     return RelationEffects(**values)
 
 

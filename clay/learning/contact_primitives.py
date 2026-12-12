@@ -609,12 +609,59 @@ def materialize(rows, origins, *, pack=None, cell_name='CLAY_CONTACT_GENERATED',
             continue
         merged = regs[k].merged()
         if p.has(rule):           # also closes notches inside one merged polygon
-            s = (p.nm(rule) + 1) // 2
+            d = p.nm(rule)
+            s = (d + 1) // 2
+            g = p.nm('grid') if p.has('grid') else 1
+            keepout = db.Region()
+            if k in ('nplus', 'pplus'):
+                if p.has('implant_to_opposite_active'):
+                    opposite = diff_by_kind['pmos'] if k == 'nplus' else (
+                        diff_by_kind['nmos'] | regs.get('tap', db.Region())
+                    )
+                    keepout |= opposite.sized(p.nm('implant_to_opposite_active'))
+                other_imp = 'pplus' if k == 'nplus' else 'nplus'
+                if other_imp in regs and not regs[other_imp].is_empty():
+                    keepout |= (regs[other_imp] - regs.get('rpm', db.Region()))
             merged = merged.sized(s).sized(-s)
-            if k in ('nplus', 'pplus') and p.has('implant_to_opposite_active'):
-                opposite = diff_by_kind['pmos' if k == 'nplus' else 'nmos']
-                merged = (merged - opposite.sized(p.nm('implant_to_opposite_active'))) \
-                    | regs[k].merged()
+            if not keepout.is_empty():
+                merged = (merged - keepout) | regs[k].merged()
+            # Morphological closing (.sized(s).sized(-s)) erodes diagonal
+            # corner-to-corner bridges whose overlap neck is < 2*s, leaving
+            # Euclidean space_check violations intact. Bridge remaining
+            # spacing violations with flush on-grid Manhattan rectangles
+            # (clipped against keepout) so no protruding tabs are created.
+            for _ in range(8):
+                sp = merged.space_check(d)
+                if sp.is_empty():
+                    break
+                raw_bridges = db.Region()
+                for ep in sp.each():
+                    raw_bridges.insert(ep.bbox())
+                bridges = db.Region()
+                for comp in raw_bridges.merged().each():
+                    b = comp.bbox()
+                    l = (b.left // g) * g
+                    bo = (b.bottom // g) * g
+                    r = ((b.right + g - 1) // g) * g
+                    t = ((b.top + g - 1) // g) * g
+                    bridges.insert(db.Box(l, bo, r, t))
+                if not keepout.is_empty():
+                    bridges = bridges - keepout
+                next_merged = (merged | bridges).merged()
+                if (next_merged ^ merged).is_empty():
+                    break
+                merged = next_merged
+            if k == 'npc' and p.has('npc_width') and not merged.width_check(p.nm('npc_width')).is_empty():
+                # Morphological closing across diagonally adjacent npc shapes can
+                # leave a narrow neck < npc_width; expand offending clusters to
+                # clean rectangles and re-close any resulting spacing gaps.
+                for _ in range(4):
+                    if merged.width_check(p.nm('npc_width')).is_empty() and merged.space_check(d).is_empty():
+                        break
+                    rebuilt = db.Region()
+                    for poly_shape in merged.merged().each():
+                        rebuilt.insert(poly_shape.bbox())
+                    merged = rebuilt.merged().sized(s).sized(-s)
         regs[k] = merged
     total = db.Region()
     for k, reg in regs.items():
