@@ -79,6 +79,12 @@ class RelationEffects:
     aspect_min_ratio: float = 0.5
     #: Upper bound on width/height when aspect_ratio='bounded' (>= min_ratio).
     aspect_max_ratio: float = 2.0
+    #: Substrate/well tap & guard-ring mode ('off', 'ptap_ring', 'full').
+    guard_ring: str = "off"
+    #: Clearance multiplier from core bbox to ptap guard ring (>= 1.0).
+    guard_ring_margin_factor: float = 1.0
+    #: Contact pitch multiplier along tap bars in cut_space units (>= 1.0).
+    guard_ring_contact_pitch_factor: float = 2.0
 
     @property
     def soft_centre_unpaired(self) -> bool:
@@ -196,6 +202,11 @@ RELATIONS: Dict[str, Relation] = {
         effect=lambda d: ("aspect_ratio", d),
         default="off",
         summary="bound overall floorplan width/height aspect ratio within [min_ratio, max_ratio]"),
+    "guard_ring": Relation(
+        decisions=("off", "ptap_ring", "full"),
+        effect=lambda d: ("guard_ring", d),
+        default="off",
+        summary="emit DRC-clean perimeter P-substrate guard ring and optional N-well ntap strips"),
 }
 
 _FIELDS = {"enforce_mirror_pairs": "mirror_pairs", "axis_rule": "mirror_axis",
@@ -207,7 +218,8 @@ _FIELDS = {"enforce_mirror_pairs": "mirror_pairs", "axis_rule": "mirror_axis",
            "net_proximity": "net_proximity",
            "diff_pair_pattern": "diff_pair_pattern",
            "passive_envelope": "passive_envelope",
-           "aspect_ratio": "aspect_ratio"}
+           "aspect_ratio": "aspect_ratio",
+           "guard_ring": "guard_ring"}
 
 
 def relation_effects(library: Mapping[str, object]) -> RelationEffects:
@@ -281,6 +293,17 @@ def relation_effects(library: Mapping[str, object]) -> RelationEffects:
         values["aspect_max_ratio"] = ar_hi
     if values.get("aspect_min_ratio", 0.5) > values.get("aspect_max_ratio", 2.0):
         raise ValueError("aspect_ratio.min_ratio must be <= aspect_ratio.max_ratio")
+    gr_cfg = stated.get("guard_ring", {})
+    if "margin_factor" in gr_cfg:
+        mf = float(gr_cfg["margin_factor"])
+        if mf < 1.0:
+            raise ValueError(f"guard_ring.margin_factor must be >= 1.0; got {mf!r}")
+        values["guard_ring_margin_factor"] = mf
+    if "contact_pitch_factor" in gr_cfg:
+        pf = float(gr_cfg["contact_pitch_factor"])
+        if pf < 1.0:
+            raise ValueError(f"guard_ring.contact_pitch_factor must be >= 1.0; got {pf!r}")
+        values["guard_ring_contact_pitch_factor"] = pf
 
     return RelationEffects(**values)
 

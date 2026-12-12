@@ -128,23 +128,42 @@ def verify_circuit_layout(layout, circuit, pack, *, routed: bool = False) -> Dic
         if has("npc_space"):
             empty("npc_space", R["npc"].space_check(p.nm("npc_space")))
             empty("npc_width", R["npc"].width_check(p.nm("npc_width")))
-    # Wells and polarity.
-    pdiff = R["active"] & R["pplus"] if "pplus" in R else db.Region()
-    ndiff = R["active"] - pdiff
-    taps_in_well = R["tap"].inside(well) if "tap" in R else db.Region()
+    # Wells and polarity (supports both dedicated tap layer as in SKY130 and
+    # active-shared taps as in GF180MCU).
+    mos_active = R["active"].interacting(poly)
+    tap_active = R["active"].not_interacting(poly)
+    if "tap" in R:
+        pdiff = R["active"] & R["pplus"] if "pplus" in R else db.Region()
+        ndiff = R["active"] - pdiff
+        var_tap = R["tap"].interacting(poly)
+        ntap = R["tap"].inside(well)
+        ntap_plain = ntap.not_interacting(poly)
+        ptap = R["tap"].outside(well)
+    else:
+        pdiff = mos_active & R["pplus"] if "pplus" in R else db.Region()
+        ndiff = mos_active - pdiff
+        var_tap = db.Region()
+        ntap = tap_active.inside(well)
+        ntap_plain = ntap
+        ptap = tap_active.outside(well)
     empty("pdiff_in_well", pdiff.sized(p.nm("well_over_active")) - well)
     empty("ndiff_to_well", ndiff.separation_check(well, p.nm("well_to_opposite_active")))
     empty("ndiff_outside_well", ndiff & well)
     empty("well_width", well.width_check(p.nm("well_width")))
     if has("well_space"):
         empty("well_space", well.space_check(p.nm("well_space")))
+    if not ntap_plain.is_empty():
+        empty("ntap_in_well", ntap_plain.sized(p.nm("well_over_active")) - well)
+    if not ptap.is_empty():
+        empty("ptap_to_well", ptap.separation_check(well, p.nm("well_to_opposite_active")))
+        empty("ptap_no_poly", ptap & poly)
     if "tap" in R:
-        empty("varactor_tap_in_well", R["tap"] - well)
+        empty("varactor_tap_in_well", var_tap - well)
         if has("var_well_over_poly"):
             empty("varactor_gate_in_well",
                   (poly & R["tap"]).sized(p.nm("var_well_over_poly")) - well)
-    for imp, own, other in (("nplus", ndiff + R.get("tap", db.Region()), pdiff),
-                            ("pplus", pdiff, ndiff + R.get("tap", db.Region()))):
+    for imp, own, other in (("nplus", ndiff + ntap, pdiff + ptap),
+                            ("pplus", pdiff + ptap, ndiff + ntap)):
         if imp not in R:
             continue
         empty(f"{imp}_encloses_diff", own.sized(p.nm("implant_over_active")) - R[imp])
@@ -200,7 +219,10 @@ def verify_circuit_layout(layout, circuit, pack, *, routed: bool = False) -> Dic
     extracted = Counter()
     unresolved = []
     poly_list = list(poly.each())
-    segments = (diff - poly).merged()
+    # Bulk/well taps carry no poly and are never MOSFET S/D segments; excluding
+    # them also prevents a hollow perimeter guard ring's bbox from enclosing
+    # every interior channel.
+    segments = ((diff - poly) - ptap - ntap_plain).merged()
     seg_list = list(segments.each())
     for ch in channels.each():
         b = ch.bbox()
@@ -209,7 +231,10 @@ def verify_circuit_layout(layout, circuit, pack, *, routed: bool = False) -> Dic
         gate = nets_of(db.Region(pp[0])) if len(pp) == 1 else set()
         # Gate runs across the diffusion: its length is the extent along the
         # diffusion's long direction, width the other.
-        touching = [s for s in seg_list if s.bbox().overlaps(b.enlarged(1)) or s.bbox().touches(b)]
+        ch_pad = db.Region(b.enlarged(1))
+        touching = [s for s in seg_list
+                    if (s.bbox().overlaps(b.enlarged(1)) or s.bbox().touches(b))
+                    and not (db.Region(s) & ch_pad).is_empty()]
         vertical = any(s.bbox().right == b.left or s.bbox().left == b.right for s in touching)
         l_nm = b.width() if vertical else b.height()
         w_nm = b.height() if vertical else b.width()

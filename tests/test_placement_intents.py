@@ -505,5 +505,62 @@ x2 n2 outn vdd vss inv
     assert 0.69 <= ratio <= 1.41, f"aspect ratio out of bounds: {ratio:.3f}"
 
 
+def test_i15_guard_ring_and_well_taps_cross_pdk(tmp_path: Path):
+    """I15: guard_ring='full' emits DRC-clean ptap guard ring + ntap well ties
+    on BOTH SKY130 (dedicated tap layer) and GF180MCU (active-shared taps),
+    reading arbitrary bulk net names (avdd/agnd) directly from SPICE."""
+    from test_circuit_primitives import GF
+
+    # Invalid parameter values fail closed
+    bad = copy.deepcopy(_library())
+    bad["relations"]["guard_ring"] = {"decision": "full", "margin_factor": 0.5}
+    with pytest.raises(ValueError, match="margin_factor"):
+        relation_effects(bad)
+
+    sky_sp = """.subckt diff_stage inp inn outp outn avdd agnd
+M1 outn inp tail agnd nfet_01v8 W=2u L=0.15u nf=2
+M2 outp inn tail agnd nfet_01v8 W=2u L=0.15u nf=2
+M3 tail inp agnd agnd nfet_01v8 W=1u L=0.15u nf=1
+M4 outn outp avdd avdd pfet_01v8 W=2u L=0.15u nf=2
+M5 outp outn avdd avdd pfet_01v8 W=2u L=0.15u nf=2
+.ends
+"""
+    gf_sp = """.subckt diff_stage inp inn outp outn avdd agnd
+M1 outn inp tail agnd nfet_03v3 W=2u L=0.28u nf=2
+M2 outp inn tail agnd nfet_03v3 W=2u L=0.28u nf=2
+M3 tail inp agnd agnd nfet_03v3 W=1u L=0.28u nf=1
+M4 outn outp avdd avdd pfet_03v3 W=2u L=0.28u nf=2
+M5 outp outn avdd avdd pfet_03v3 W=2u L=0.28u nf=2
+.ends
+"""
+    for tag, sp, pdk in (("sky130", sky_sp, SKY), ("gf180mcu", gf_sp, GF)):
+        circuit = parse_spice(sp, pdk)
+        lib = copy.deepcopy(_library())
+        lib["relations"]["guard_ring"] = {
+            "decision": "full",
+            "margin_factor": 1.2,
+            "contact_pitch_factor": 2.0,
+        }
+        out_gds = tmp_path / f"{tag}_guard_ring.gds"
+        res = cg.generate_circuit(
+            circuit, lib, pdk, out_gds,
+            quick_seconds=5, final_seconds=10, workers=4,
+            axes=["vertical"], fold_targets=[None],
+            orientation_search=False, max_rounds=1, log=lambda *_: None,
+        )
+        best = res["best"]
+        assert best["verification"]["passed"], f"{tag} failed: {best['verification']['failed']}"
+        gr = best["guard_ring"]
+        assert gr["mode"] == "full"
+        assert gr["ptap_net"] == "agnd"
+        assert gr["ntap_net"] == "avdd"
+        assert gr["ptap_cuts"] >= 8
+        assert gr["ntap_strips"] >= 1
+        assert gr["ntap_cuts"] >= 2
+        assert best["verification"]["checks"].get("ptap_to_well") is True
+        assert best["verification"]["checks"].get("ntap_in_well") is True
+
+
+
 
 

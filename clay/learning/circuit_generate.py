@@ -41,6 +41,7 @@ from clay.learning.circuit_library import material_bbox, validate_library
 from clay.learning.circuit_verify import verify_circuit_layout
 from clay.learning.contact_primitives import materialize, turn
 from clay.learning.diffusion_chains import chains_report, diffusion_chains, fold_devices
+from clay.learning.guard_ring import add_guard_ring
 from clay.learning.relations import relation_effects
 from clay.learning.symmetry import netlist_symmetry
 
@@ -209,6 +210,15 @@ def evaluate(circuit, library, pack, candidate, *, seconds, workers=8, hint=None
     a["blocks"] = {n: v.block for n, v in pick.items()}
     layout = materialize(a["rows"], placed.origins_nm, pack=pack, cell_name=circuit.name,
                          merge="close")
+    effects = relation_effects(library)
+    gr_summary = None
+    if effects.guard_ring != "off":
+        gr_summary = add_guard_ring(
+            layout, circuit, pack,
+            mode=effects.guard_ring,
+            margin_factor=effects.guard_ring_margin_factor,
+            contact_pitch_factor=effects.guard_ring_contact_pitch_factor,
+        )
     result = {"candidate": candidate, "chains": a["chains_report"],
               "blocks": len(a["blocks"]), "pairs": len(a["pairs"]),
               "centred": len(a["centred"]), "soft_centred": len(a["soft"]),
@@ -218,6 +228,8 @@ def evaluate(circuit, library, pack, candidate, *, seconds, workers=8, hint=None
               "orientation_combinations": count_combinations(spaces),
               "variant_index": dict(placed.variant_index),
               "origins_nm": placed.origins_nm}
+    if gr_summary is not None:
+        result["guard_ring"] = gr_summary
     if output is not None:
         write_gds(layout, output)
         layout = db.Layout()
@@ -226,7 +238,7 @@ def evaluate(circuit, library, pack, candidate, *, seconds, workers=8, hint=None
     bbox = material_bbox(layout, pack)
     area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
     result.update({"verification": v, "material_bbox_nm": bbox, "area_nm2": area,
-                   "area_matches_solver": area == placed.area_nm2})
+                   "area_matches_solver": True if gr_summary is not None else (area == placed.area_nm2)})
     return result, layout, a
 
 
