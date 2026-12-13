@@ -104,12 +104,19 @@ pl = place_blocks(a["spaces"], a["intents"], pack=pack, axis="horizontal",
                   seconds=30.0, canonical_seconds=30.0, workers=4, soft_area_slack_pct=10.0)
 rows = {n: v.row for n, v in chosen(a["spaces"], pl.variant_index).items()}
 layout = materialize(rows, pl.origins_nm, pack=pack, cell_name=circuit.name, merge="close")
-add_guard_ring(layout, circuit, pack, mode="full", margin_factor=1.5, contact_pitch_factor=3.0)
-ver = verify_circuit_layout(layout, circuit, pack)
+add_guard_ring(layout, circuit, pack, mode="full", margin_factor=1.5,
+               contact_pitch_factor=3.0, wells_nm=pl.wells_nm)
+ver = verify_circuit_layout(layout, circuit, pack, wells_nm=pl.wells_nm)
 assert ver["passed"], ver["failed"]
 ```
 
 ---
+
+### 护环与面积判定
+
+当 PMOS 分属多个体端网络时，生成器用 `pl.wells_nm` 确定每个 N 阱所属的网络，回读时通过接触孔检查金属标签。`ntap_nets` 与 `ntap_boxes_nm` 一一对应。缺少多体端阱归属信息、归属有歧义或单个衬底环对应多个 NMOS 体端网络时，生成器拒绝该候选。
+
+护环可能扩展 N 阱并改变候选的面积排序。启用护环后，生成器逐个生成候选，比较通过验证的成品包围盒面积 `area_nm2`。求解器的 `OPTIMAL` 和 `solver.area_nm2` 仅针对护环插入前的核心区，最终面积的最优性标志保持为假。可运行 `pytest tests/test_guard_ring.py -q` 复测两个工艺的阱归属和面积选择。
 
 ## 5. 验证结果与明确边界
 
@@ -124,7 +131,7 @@ assert ver["passed"], ver["failed"]
    ```
    - 实测 **`96 passed, 7 skipped, 0 failed`**，覆盖全部新增意图、跨线程确定性、NDA/PDK 卫生、原语分类静态约束，以及 **GF180MCU 两级 CMOS 运放（Two-Stage OTA）** 与 **GF180MCU 层次差分电路** 跨工艺/跨电路端到端生成与验证。
 2. **SKY130 JKU `adc_comp_latch`（59 叶器件，开发/诊断样本）**：
-   - 全套 18 条意图无参考运行结果：**`OPTIMAL`**，回读 GDS **53/53 项本地检查全通过**；
+   - 原开发样本的核心区求解状态为 **`OPTIMAL`**，回读 GDS **53/53 项本地检查全通过**；
    - 有效尺寸 `21.76 × 24.82 µm`（`539.97 µm²`，纵横比 `0.877`）；
    - `20/20` 扩散岛分布与 `295/295` S/D 接触孔、`12/12` 外侧边缘哑元、`0 nm` MIM-Varactor 对齐；
    - PMOS 全带严格位于 NMOS 上方（净间距 `545 nm`）且顶边生成 `10.78 µm` 横向 `ntap` 条（16 孔）+ 外圈 `ptap` 保护环（132 孔）；

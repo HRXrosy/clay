@@ -223,7 +223,7 @@ def evaluate(circuit, library, pack, candidate, *, seconds, workers=8, hint=None
     if effects.guard_ring != "off":
         gr_summary = add_guard_ring(
             layout, circuit, pack,
-            mode=effects.guard_ring,
+            mode=effects.guard_ring, wells_nm=placed.wells_nm,
             margin_factor=effects.guard_ring_margin_factor,
             contact_pitch_factor=effects.guard_ring_contact_pitch_factor,
         )
@@ -242,11 +242,11 @@ def evaluate(circuit, library, pack, candidate, *, seconds, workers=8, hint=None
         write_gds(layout, output)
         layout = db.Layout()
         layout.read(str(output))
-    v = verify_circuit_layout(layout, circuit, pack)
+    v = verify_circuit_layout(layout, circuit, pack, wells_nm=placed.wells_nm)
     bbox = material_bbox(layout, pack)
     area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
     result.update({"verification": v, "material_bbox_nm": bbox, "area_nm2": area,
-                   "area_matches_solver": True if gr_summary is not None else (area == placed.area_nm2)})
+                   "area_matches_solver": area == placed.area_nm2})
     return result, layout, a
 
 
@@ -340,6 +340,10 @@ def search_constructions(circuit, library, pack, *, symmetry, quick_seconds=15.0
     validate_library(library)
     sym = symmetry
     effects = relation_effects(library)
+    # The solver optimizes the core. Tap placement may extend wells and
+    # change the ordering of final areas, so materialize every guarded candidate.
+    if effects.guard_ring != "off":
+        prune = False
     enforce_pairs = effects.enforce_mirror_pairs and sym is not None
     if not enforce_pairs:
         axes = [None]
@@ -542,7 +546,7 @@ def finalize(circuit, library, pack, output, search, chosen, *, quick_seconds=15
     write_gds(best["layout"], output)
     readback = db.Layout()
     readback.read(str(output))
-    v = verify_circuit_layout(readback, circuit, pack)
+    v = verify_circuit_layout(readback, circuit, pack, wells_nm=best["result"]["solver"]["wells_nm"])
     bbox = material_bbox(readback, pack)
     if not v["passed"]:
         raise ValueError(f"readback verification failed: {v['failed']}")
@@ -610,6 +614,9 @@ def _certificate(records, best, settled, folds, axes, orientation_search, trace,
     (GLOBAL_COORDINATOR_DESIGN_zh.md §8.1, step S0).
     """
     rows, open_ = [], []
+    guarded = "guard_ring" in best["result"]
+    if guarded:
+        open_.append("guard ring added after placement: solver optimality covers core area only")
     for r in records:
         row = {"candidate": r["candidate"], "kind": r["kind"]}
         if r["kind"] == "solved":
@@ -622,7 +629,7 @@ def _certificate(records, best, settled, folds, axes, orientation_search, trace,
         if r.get("fallback"):
             row["fallback"] = r["fallback"]
         if r is best:
-            proven_winner = r["status"] == "OPTIMAL" and not r.get("fallback")
+            proven_winner = not guarded and r["status"] == "OPTIMAL" and not r.get("fallback")
             row["settled"] = "winner" if proven_winner else "winner (not proven optimal)"
             if r.get("fallback"):
                 open_.append(f"{r['candidate']}: winner is the fixed-orientation fallback")
@@ -632,7 +639,8 @@ def _certificate(records, best, settled, folds, axes, orientation_search, trace,
             row["settled"] = (f"area {r['area']} > best {best['area']}: canonical placement "
                               "not run (it only picks among equal-area placements)")
         elif r["kind"] == "solved" and r["verified"] and r["status"] == "OPTIMAL" and not r.get("fallback"):
-            row["settled"] = "solved optimal, not better"
+            row["settled"] = ("core optimal, guarded area not better" if guarded
+                              else "solved optimal, not better")
         elif settled(r, best):
             row["settled"] = f"bound {r['bound']} > best {best['area']}"
         else:
@@ -677,9 +685,12 @@ def _certificate(records, best, settled, folds, axes, orientation_search, trace,
                      if symmetry is not None else "")
                   + "."),
         "fixed_choices": fixed_choices,
-        "search": "per candidate: joint orientation+position CP-SAT; between candidates: "
-                  "best-first branch and bound on the CP-SAT lower bound (strict: a bound "
-                  "equal to the best area is not pruned)",
+        "search": ("per candidate: joint orientation+position CP-SAT on core area; "
+                   "compare all verified layouts by material area after guard ring insertion"
+                   if guarded else
+                   "per candidate: joint orientation+position CP-SAT; between candidates: "
+                   "best-first branch and bound on the CP-SAT lower bound (strict: a bound "
+                   "equal to the best area is not pruned)"),
         # The priority order used to compare solutions and candidates
         # (GLOBAL_COORDINATOR_DESIGN_zh.md §2.1), and the winner's vector.
         "objective": ["hard_constraints", "area_nm2", "soft_relation_cost",

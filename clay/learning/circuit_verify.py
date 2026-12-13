@@ -29,6 +29,8 @@ from typing import Dict, List, Optional
 
 import klayout.db as db
 
+from clay.learning.guard_ring import _bulk_nets, _well_owner
+
 SCHEMA = "clay.circuit-verify.v1"
 
 
@@ -62,7 +64,7 @@ def _labels_in(polygon, texts):
     return {s for pt, s in texts if polygon.inside(pt)}
 
 
-def verify_circuit_layout(layout, circuit, pack, *, routed: bool = False) -> Dict[str, object]:
+def verify_circuit_layout(layout, circuit, pack, *, routed: bool = False, wells_nm=None) -> Dict[str, object]:
     p = pack
     R = _regions(layout, p)
     T = _texts(layout, p)
@@ -214,6 +216,33 @@ def verify_circuit_layout(layout, circuit, pack, *, routed: bool = False) -> Dic
             if not (db.Region(q) & cuts).is_empty():
                 found |= _labels_in(q, m1_labels)
         return found
+
+    # Check the actual metal labels reached via the tap cuts, including
+    # after GDS readback. Well extensions must retain their placement owner.
+    if not ntap_plain.is_empty():
+        domains = _bulk_nets(circuit, "pmos")
+        mismatches = []
+        for island in well.each():
+            taps = ntap_plain.inside(db.Region(island))
+            if taps.is_empty():
+                continue
+            try:
+                owner = _well_owner(island, domains, wells_nm)
+            except ValueError as exc:
+                mismatches.append(str(exc))
+                continue
+            for tap in taps.each():
+                labels = nets_of(db.Region(tap))
+                if labels != {owner}:
+                    mismatches.append(f"{tap.bbox()}: expected {owner}, got {sorted(labels)}")
+        checks["ntap_bulk_labels"] = not mismatches
+        if mismatches:
+            notes["ntap_bulk_labels"] = mismatches[:5]
+    if not ptap.is_empty():
+        substrate = _bulk_nets(circuit, "nmos")
+        if substrate:
+            checks["ptap_bulk_labels"] = len(substrate) == 1 and all(
+                nets_of(db.Region(tap)) == substrate for tap in ptap.each())
 
     marker_roles = sorted({r for ms in p.model_markers.values() for r in ms})
     extracted = Counter()

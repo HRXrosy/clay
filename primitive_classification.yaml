@@ -691,7 +691,7 @@ primitives:
                        rpm_space, plate_over_cap, cap_over_via, cap_space, plate_space,
                        metal4_over_via3]
     implementation: clay.learning.circuit_verify:verify_circuit_layout
-    signature: {inputs: {layout: Layout, circuit: Netlist, pack: Pack}, params: [routed], output: Verification}
+    signature: {inputs: {layout: Layout, circuit: Netlist, pack: Pack}, params: [routed, wells_nm], output: Verification}
     determinism: pure
     summary: >-
       Local DRC subset for every rule the constructors read, plus label-based

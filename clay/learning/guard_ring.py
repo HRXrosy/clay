@@ -12,8 +12,7 @@ Supported modes (``I15`` ``guard_ring`` relation):
 """
 from __future__ import annotations
 
-from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import klayout.db as db
 
@@ -26,23 +25,23 @@ def _floor_grid(v: int, g: int) -> int:
     return (int(v) // g) * g
 
 
-def _bulk_nets(circuit) -> Tuple[Optional[str], Optional[str]]:
-    """Return ``(nmos_bulk_net, pmos_bulk_net)`` from netlist MOS bulk pins."""
-    n_bulks: Counter = Counter()
-    p_bulks: Counter = Counter()
-    for d in circuit.devices:
-        if d.cls != "mos":
-            continue
-        bnet = d.nets.get("b") or d.nets.get("B")
-        if not bnet:
-            continue
-        if d.kind == "nmos":
-            n_bulks[bnet] += 1
-        elif d.kind == "pmos":
-            p_bulks[bnet] += 1
-    n_net = n_bulks.most_common(1)[0][0] if n_bulks else None
-    p_net = p_bulks.most_common(1)[0][0] if p_bulks else None
-    return n_net, p_net
+def _bulk_nets(circuit, kind: str) -> set[str]:
+    return {d.net("b") for d in circuit.devices if d.cls == "mos" and d.kind == kind}
+
+
+def _well_owner(well, domains, wells_nm):
+    """Resolve the original well envelope, including after a tap extends it."""
+    if wells_nm is None:
+        if len(domains) == 1:
+            return next(iter(domains))
+        raise ValueError("multiple PMOS bulk nets require placement wells_nm")
+    region = db.Region(well)
+    owners = [net for net, box in wells_nm.items()
+              if not (db.Region(db.Box(*box)) & region).is_empty()]
+    if (len(owners) != 1 or owners[0] not in domains
+            or not (db.Region(db.Box(*wells_nm[owners[0]])) - region).is_empty()):
+        raise ValueError(f"ambiguous or missing PMOS well owner at {well.bbox()}: {owners}")
+    return owners[0]
 
 
 def _regions(layout: db.Layout, pack) -> Dict[str, db.Region]:
@@ -93,10 +92,12 @@ def _place_cuts_along_bar(bar: db.Box, *, cut: int, enc: int, pitch: int, g: int
 
 def add_guard_ring(layout: db.Layout, circuit, pack, *, mode: str = "full",
                    margin_factor: float = 1.0,
-                   contact_pitch_factor: float = 2.0) -> Dict[str, object]:
+                   contact_pitch_factor: float = 2.0, wells_nm=None) -> Dict[str, object]:
     """Insert DRC-clean, PDK-parameterised ntap strips and/or a perimeter ptap
     guard ring into ``layout`` in place.
 
+    Pass the placement's wells_nm mapping for multiple PMOS body domains.
+    A single substrate ring cannot represent multiple NMOS body nets.
     Returns a structured audit summary of what was added.
     """
     if mode == "off":
@@ -131,7 +132,11 @@ def add_guard_ring(layout: db.Layout, circuit, pack, *, mode: str = "full",
     metal_t = _ceil_grid(max(cut + 2 * m_over, m_w), g)
     pitch = _ceil_grid(cut + max(cut_sp, int(round(float(contact_pitch_factor) * cut_sp))), g)
 
-    n_bulk, p_bulk = _bulk_nets(circuit)
+    n_bulks = _bulk_nets(circuit, "nmos")
+    if len(n_bulks) > 1:
+        raise ValueError("a single ptap ring cannot serve multiple NMOS bulk nets")
+    n_bulk = next(iter(n_bulks), None)
+    p_bulks = _bulk_nets(circuit, "pmos")
     m1_label_layer = pack.annotation_layers.get("metal1")
 
     def layer_idx(role: str) -> int:
@@ -142,7 +147,8 @@ def add_guard_ring(layout: db.Layout, circuit, pack, *, mode: str = "full",
     ntap_cuts_total = 0
     ntap_boxes: List[List[int]] = []
 
-    if mode == "full" and p_bulk is not None:
+    ntap_nets: List[str] = []
+    if mode == "full" and p_bulks:
         R = _regions(layout, pack)
         well = R["nwell"]
         poly = R["poly"]
@@ -161,12 +167,12 @@ def add_guard_ring(layout: db.Layout, circuit, pack, *, mode: str = "full",
         min_len_imp = _ceil_grid((imp_area + nplus_t - 1) // nplus_t, g)
         min_strip_len = max(min_len_m, min_len_imp, _ceil_grid(cut + 2 * enc, g))
 
-        well_polys = list(well.each())
-        for wp in well_polys:
+        # Resolve every domain before modifying any layer. Varactor-only
+        # islands do not need PMOS taps.
+        owned_wells = [(wp, _well_owner(wp, p_bulks, wells_nm)) for wp in well.each()
+                       if not (pdiff & db.Region(wp)).is_empty()]
+        for wp, p_bulk in owned_wells:
             w_reg = db.Region(wp)
-            # Only PMOS wells (containing pdiff) that don't already hold a plain ntap
-            if (pdiff & w_reg).is_empty():
-                continue
             wb = wp.bbox()
             other_wells = well - w_reg
 
@@ -346,6 +352,7 @@ def add_guard_ring(layout: db.Layout, circuit, pack, *, mode: str = "full",
                 m1 = (m1 | m_reg).merged()
                 nplus_reg = (nplus_reg | n_reg).merged()
                 well = (well | w_add).merged()
+                ntap_nets.append(p_bulk)
                 ntap_strips += 1
                 ntap_cuts_total += len(cuts)
                 ntap_boxes.append([tbox.left, tbox.bottom, tbox.right, tbox.top])
@@ -424,7 +431,8 @@ def add_guard_ring(layout: db.Layout, circuit, pack, *, mode: str = "full",
         "ptap_net": n_bulk,
         "ptap_ring_bbox_nm": [pplus_out.left, pplus_out.bottom, pplus_out.right, pplus_out.top],
         "ptap_cuts": len(ring_cuts),
-        "ntap_net": p_bulk,
+        "ntap_net": next(iter(p_bulks)) if len(p_bulks) == 1 else None,
+        "ntap_nets": ntap_nets,
         "ntap_strips": ntap_strips,
         "ntap_cuts": ntap_cuts_total,
         "ntap_boxes_nm": ntap_boxes,

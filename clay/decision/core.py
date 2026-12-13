@@ -201,6 +201,10 @@ def conclude(circuit, library, pack, output, options, *, objective="area", searc
                     f"objective {list(OBJECTIVES[objective][1](m))} not better"})
         levels.append(row)
     local = result["decider"]
+    guarded = "guard_ring" in result["best"]
+    if guarded:
+        open_.append("solver optimizes core area before guard ring insertion")
+        all_proven = False
     # In scope means: every candidate of every option settled (solved to
     # optimality, refused, or - when the objective is area - excluded by a
     # sound bound), the winner itself optimal and not a fallback, and no
@@ -209,7 +213,8 @@ def conclude(circuit, library, pack, output, options, *, objective="area", searc
               and not local["open_angles"])
     result["coordinator"] = {
         "objective": {"name": objective, "levels": list(OBJECTIVES[objective][0]),
-                      "evaluated_on": "each candidate's area-optimal placement",
+                      "evaluated_on": ("each candidate after guard ring insertion" if guarded
+                                       else "each candidate's area-optimal placement"),
                       "tie_break": "mapping rule rank, then candidate content"},
         "scope": _scope(options, search_symmetry, table),
         "levels": {"symmetry_mapping": levels},
